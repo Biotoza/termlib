@@ -417,12 +417,21 @@ internal fun isNonRenderingFormatCodepoint(codepoint: Int): Boolean = when (code
 
 internal fun TerminalLine.Cell.renderableText(): String? {
     if (isImagePlaceholder) return null
+    return renderableRunText(char, combiningChars)
+}
+
+/**
+ * Run-storage mirror of [TerminalLine.Cell.renderableText] for the hd8 render
+ * path: the same format-control filtering, fed from a run's [char] plus
+ * [combiningChars] slice instead of a Cell object (the render hot path never
+ * materializes Cells). Returns null when nothing should be drawn.
+ */
+internal fun renderableRunText(char: Char, combiningChars: List<Char>): String? {
     if (combiningChars.isEmpty()) {
-        val c = char
-        if (c == ' ' || c == '\u0000' || isNonRenderingFormatCodepoint(c.code)) {
+        if (char == ' ' || char == '\u0000' || isNonRenderingFormatCodepoint(char.code)) {
             return null
         }
-        return c.toString()
+        return char.toString()
     }
 
     var needsFilter = char == '\u0000' || char.isHighSurrogate() || isNonRenderingFormatCodepoint(char.code)
