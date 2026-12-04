@@ -43,8 +43,11 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.DropdownMenu
@@ -142,6 +145,8 @@ private val logger = LoggerFactory.getLogger("org.connectbot.terminal.Terminal")
 private enum class GestureType {
     Undetermined,
     Scroll,
+    HorizontalScroll,
+    SingleStepSwipe,
     Selection,
     Zoom,
     HandleDrag,
@@ -199,12 +204,35 @@ private const val CALLBACK_LONG_PRESS_MS = 400L
 private const val MOUSE_MODE_LONG_PRESS_MS = 900L
 
 /**
- * How long a press must be held before it becomes a Haven text selection.
- * [mouseMode] true means the remote app asked for the mouse, so clicks belong
- * to it and the press gets [MOUSE_MODE_LONG_PRESS_MS] of grace; otherwise the
- * platform's own timeout applies. Pure so the policy is testable (#435).
+ * Hold duration required to enter Haven text selection when latched swipe-gesture
+ * mode is active: long enough that pausing before a drag or performing a
+ * double-touch (`touch -> release -> touch -> move -> hold`) does not trigger
+ * text selection early, while `touch + hold + delay` still opens selection.
  */
-internal fun longPressDelayMs(mouseMode: Boolean, systemLongPressMs: Long): Long = if (mouseMode) MOUSE_MODE_LONG_PRESS_MS else systemLongPressMs
+private const val SWIPE_MODE_LONG_PRESS_MS = 1200L
+
+/**
+ * Maximum lift-to-touch gap (ms) for recognizing the second touch of a
+ * double-touch scroll-on-hold gesture (`touch -> release -> touch -> move -> hold`).
+ */
+private const val DOUBLE_TOUCH_TIMEOUT_MS = 500L
+
+/**
+ * How long a press must be held before it becomes a Haven text selection.
+ * [swipeMode] true gives [SWIPE_MODE_LONG_PRESS_MS] so swipe/double-touch
+ * gestures aren't stolen by early selection; [mouseMode] true gives
+ * [MOUSE_MODE_LONG_PRESS_MS] of grace (#435); otherwise the platform's own
+ * timeout applies. Pure so the policy is testable (#435).
+ */
+internal fun longPressDelayMs(
+    mouseMode: Boolean,
+    systemLongPressMs: Long,
+    swipeMode: Boolean = false,
+): Long = when {
+    swipeMode -> maxOf(SWIPE_MODE_LONG_PRESS_MS, systemLongPressMs)
+    mouseMode -> maxOf(MOUSE_MODE_LONG_PRESS_MS, systemLongPressMs)
+    else -> systemLongPressMs
+}
 
 /**
  * Whether a tap landing while a selection is showing is spent dismissing that
@@ -365,12 +393,19 @@ private const val MAX_PINCH_FONT_SP = 32f
 private val COPY_BUTTON_SIZE = 48.dp
 
 /**
+ * Horizontal text padding inside the Copy and Paste selection pills so longer
+ * localized labels (e.g. Russian "Копировать") expand the pill cleanly on one
+ * line instead of wrapping mid-word (#794).
+ */
+private val COPY_BUTTON_HORIZONTAL_PADDING = 12.dp
+
+/**
  * Vertical offset for the copy button above the selection in dp.
  */
 private val COPY_BUTTON_OFFSET = 48.dp
 
 /**
- * Total width of the floating Copy / more-options / Paste pill row shown
+ * Minimum width of the floating Copy / more-options / Paste pill row shown
  * while a selection is active: a Paste pill rides along when a paste
  * handler is attached, adding one pill and one 8dp gap (#661).
  */
@@ -379,6 +414,14 @@ internal fun selectionOverlayRowWidth(hasPaste: Boolean): Dp = if (hasPaste) {
 } else {
     COPY_BUTTON_SIZE * 2 + 8.dp
 }
+
+/**
+ * Effective pixel width of the selection pill row for right-edge clamping:
+ * uses the actual laid-out width when localized labels expand the Copy/Paste
+ * pills beyond [minRowWidthPx], falling back to [minRowWidthPx] on the first
+ * composition pass before layout (#794).
+ */
+internal fun effectiveSelectionOverlayRowWidthPx(minRowWidthPx: Float, measuredRowWidthPx: Int): Float = maxOf(minRowWidthPx, measuredRowWidthPx.toFloat())
 
 /**
  * Clamp the pill row's left edge so the whole row stays inside the
@@ -756,6 +799,7 @@ internal fun TerminalWithAccessibility(
     // being keyed on them: pointerInput only restarts on terminalEmulator /
     // gestureCallback, so a captured Boolean would go stale. (#435)
     val currentMouseModeActive by rememberUpdatedState(mouseModeActive)
+    val currentTapToPositionCursorOnPrompt by rememberUpdatedState(tapToPositionCursorOnPrompt)
 
     val density = LocalDensity.current
     // Density-scaled once here; every scroll site below uses this, never a raw
@@ -1093,7 +1137,19 @@ internal fun TerminalWithAccessibility(
             }
 
             override fun selectAll() {
-                selectionManager.selectAll(screenState.snapshot.rows, screenState.snapshot.cols)
+                selectionManager.selectAll(
+                    rows = screenState.snapshot.rows,
+                    cols = screenState.snapshot.cols,
+                    scrollbackSize = screenState.snapshot.scrollback.size,
+                    scrollbackPosition = screenState.scrollbackPosition,
+                )
+            }
+
+            override fun selectAllVisible() {
+                selectionManager.selectAllVisible(
+                    rows = screenState.snapshot.rows,
+                    cols = screenState.snapshot.cols,
+                )
             }
 
             override fun finishSelection() {
@@ -1331,7 +1387,8 @@ internal fun TerminalWithAccessibility(
     // Stored as plain vars in a remembered holder so writes don't trigger recomposition.
     val tapTracker = remember(terminalEmulator) {
         object {
-            var lastTimestamp = 0L
+            var lastTimestamp = -1L
+            var lastUpTimestamp = -1L
             var lastPosition = Offset.Zero
         }
     }
@@ -1578,7 +1635,11 @@ internal fun TerminalWithAccessibility(
             // This ensures the Copy button resets to the last visible line when the screen
             // shrinks (e.g. keyboard up) without forcing a scroll to the bottom.
             if (selectionManager.mode != SelectionMode.NONE) {
-                selectionManager.clampToDimensions(newRows, newCols)
+                selectionManager.clampToDimensions(
+                    newRows,
+                    newCols,
+                    screenState.scrollbackPosition,
+                )
             }
         }
 
@@ -1944,6 +2005,24 @@ internal fun TerminalWithAccessibility(
                         awaitEachGesture {
                             var gestureType: GestureType = GestureType.Undetermined
                             val down = awaitFirstDown(requireUnconsumed = false)
+                            var upUptimeMillis = down.uptimeMillis
+                            val vertSwipeMode =
+                                gestureCallback?.verticalSingleTouchSwipeMode()
+                                    ?: SingleTouchSwipeMode.Default
+                            val horizSwipeMode =
+                                gestureCallback?.horizontalSingleTouchSwipeMode()
+                                    ?: SingleTouchSwipeMode.Default
+                            val swipeModeActive =
+                                vertSwipeMode != SingleTouchSwipeMode.Default ||
+                                    horizSwipeMode != SingleTouchSwipeMode.Default
+                            val doubleTouchTimeoutMs = if (swipeModeActive) {
+                                maxOf(viewConfiguration.doubleTapTimeoutMillis, DOUBLE_TOUCH_TIMEOUT_MS)
+                            } else {
+                                viewConfiguration.doubleTapTimeoutMillis
+                            }
+                            val isDoubleTouch = tapTracker.lastUpTimestamp >= 0L &&
+                                (down.uptimeMillis - tapTracker.lastUpTimestamp) in
+                                0L..doubleTouchTimeoutMs
 
                             // Touch-sampling helpers (ported from upstream 6209b978):
                             // edge-reach keeps the outermost cells selectable without
@@ -1982,6 +2061,7 @@ internal fun TerminalWithAccessibility(
                                         baseCharWidth,
                                         baseCharHeight,
                                         keyboardCoveredPx = keyboardCoveredPx,
+                                        rows = screenState.snapshot.rows,
                                     )
                                     if (touchingStart || touchingEnd) {
                                         gestureType = GestureType.HandleDrag
@@ -2175,6 +2255,7 @@ internal fun TerminalWithAccessibility(
                                         thresholdMs = longPressDelayMs(
                                             mouseMode = currentMouseModeActive,
                                             systemLongPressMs = viewConfiguration.longPressTimeoutMillis,
+                                            swipeMode = swipeModeActive,
                                         ),
                                         mouseMode = currentMouseModeActive,
                                         movedPx = gestureMaxMovePx,
@@ -2191,6 +2272,10 @@ internal fun TerminalWithAccessibility(
                             val callbackLongPressJob: kotlinx.coroutines.Job? = null
 
                             val longPressJob = launch {
+                                // In swipe-gesture mode, the second touch of a double-touch
+                                // (`touch -> release -> touch -> move -> hold`) is armed for
+                                // scroll-on-hold, so never hijack it into text selection.
+                                if (isDoubleTouch && swipeModeActive) return@launch
                                 // #435: a mouse-mode app owns clicks, so give the
                                 // press longer before we steal it for a selection —
                                 // otherwise a careful tap on a zellij/tmux tab never
@@ -2199,6 +2284,7 @@ internal fun TerminalWithAccessibility(
                                     longPressDelayMs(
                                         mouseMode = currentMouseModeActive,
                                         systemLongPressMs = viewConfiguration.longPressTimeoutMillis,
+                                        swipeMode = swipeModeActive,
                                     ),
                                 )
                                 // Haven-local text selection on long-press. Previously
@@ -2267,6 +2353,8 @@ internal fun TerminalWithAccessibility(
                                 val probed = awaitPointerEvent()
                                 if (probed.changes.all { !it.pressed }) {
                                     releasedDuringProbe = true
+                                    upUptimeMillis = probed.changes.firstOrNull()?.uptimeMillis
+                                        ?: down.uptimeMillis
                                 }
                                 probed.changes.firstOrNull { it.id != down.id && it.pressed }
                             }
@@ -2360,6 +2448,8 @@ internal fun TerminalWithAccessibility(
                             // 5. Event loop for single-touch gestures
                             // Track accumulated scroll for callback quantization
                             var accumulatedScrollY = 0f
+                            var accumulatedScrollX = 0f
+                            var rowQuantumStepsFired = 0
                             // Track whether this is a horizontal drag (tab swipe)
                             var isHorizontalDrag = false
                             // Held-swipe state (#524): the current direction and
@@ -2368,6 +2458,12 @@ internal fun TerminalWithAccessibility(
                             // finger jitter doesn't flicker the direction.
                             var swipeHoldDirection = SwipeHoldDirection.Up
                             var swipeHoldFlipAccum = 0f
+                            // Single-step-with-reversal state: emits one step on
+                            // classification, nothing further along the same direction,
+                            // and one opposite step each time counter-travel exceeds touch slop.
+                            var singleStepDirection = SwipeHoldDirection.Up
+                            var singleStepReverseAccum = 0f
+                            var singleStepClassifiedOnThisEvent = false
                             // Last cell coordinates dispatched as a MouseDrag(Move),
                             // used to quantize per-pixel events down to per-cell.
                             var lastMouseDragCol = -1
@@ -2465,7 +2561,11 @@ internal fun TerminalWithAccessibility(
                             while (!releasedDuringProbe) {
                                 val event: PointerEvent =
                                     awaitPointerEvent(PointerEventPass.Main)
-                                if (event.changes.all { !it.pressed }) break
+                                if (event.changes.all { !it.pressed }) {
+                                    upUptimeMillis = event.changes.firstOrNull()?.uptimeMillis
+                                        ?: upUptimeMillis
+                                    break
+                                }
 
                                 val change = event.changes.first()
                                 // Farthest the finger strayed from where it landed —
@@ -2522,45 +2622,90 @@ internal fun TerminalWithAccessibility(
                                             val absDx = kotlin.math.abs(totalDx)
                                             val absDy = kotlin.math.abs(totalDy)
                                             if (absDx > absDy) {
+                                                val canOfferHold =
+                                                    horizSwipeMode == SingleTouchSwipeMode.Default || isDoubleTouch
                                                 longPressJob.cancel()
                                                 callbackLongPressJob?.cancel()
                                                 if (selectionManager.mode != SelectionMode.NONE) {
                                                     selectionManager.clearSelection()
                                                 }
-                                                // Offer the swipe as a held gesture first
-                                                // (#524): a host in swipe-arrows mode claims
-                                                // it and owns ←/→ key repeat; unclaimed
-                                                // horizontal drags stay with the pager.
                                                 val holdDir = if (totalDx > 0) SwipeHoldDirection.Right else SwipeHoldDirection.Left
-                                                if (gestureCallback?.onSwipeHoldStart(downCol, downRow, holdDir) == true) {
+                                                if (canOfferHold && gestureCallback?.onSwipeHoldStart(downCol, downRow, holdDir) == true) {
                                                     swipeHoldDirection = holdDir
                                                     swipeHoldFlipAccum = 0f
                                                     gestureType = GestureType.SwipeHold
                                                 } else {
-                                                    // Horizontal drag — let pager handle
-                                                    isHorizontalDrag = true
+                                                    when (horizSwipeMode) {
+                                                        SingleTouchSwipeMode.SingleStepWithReversal -> {
+                                                            singleStepDirection = holdDir
+                                                            singleStepReverseAccum = 0f
+                                                            singleStepClassifiedOnThisEvent = true
+                                                            gestureType = GestureType.SingleStepSwipe
+                                                            touchScrollActive = true
+                                                            gestureCallback?.onHorizontalScroll(
+                                                                downCol,
+                                                                downRow,
+                                                                scrollLeft = holdDir == SwipeHoldDirection.Right,
+                                                            )
+                                                        }
+
+                                                        SingleTouchSwipeMode.TrackFingerByRowHeight -> {
+                                                            accumulatedScrollX = totalDx - dragAmount.x
+                                                            gestureType = GestureType.HorizontalScroll
+                                                            touchScrollActive = true
+                                                        }
+
+                                                        SingleTouchSwipeMode.Default -> {
+                                                            // Horizontal drag — let pager handle
+                                                            isHorizontalDrag = true
+                                                        }
+                                                    }
                                                 }
                                             } else {
-                                                // Vertical swipe → Scroll. In mouse mode this
-                                                // forwards the wheel to the app, scrolling the
-                                                // multiplexer pane; with no callback it scrolls
-                                                // Haven's local scrollback. A copy-mode selection
-                                                // now needs an explicit long-press first
-                                                // (armMouseDrag above), so a one-finger swipe is
-                                                // always a scroll and the two no longer fight
-                                                // over the same gesture. (#186)
+                                                // Vertical swipe → Scroll / SingleStepSwipe / SwipeHold.
+                                                val canOfferHold =
+                                                    vertSwipeMode == SingleTouchSwipeMode.Default || isDoubleTouch
                                                 longPressJob.cancel()
                                                 callbackLongPressJob?.cancel()
-                                                // Offer as a held gesture first (#524);
-                                                // unclaimed swipes keep quantized Scroll.
                                                 val holdDir = if (totalDy < 0) SwipeHoldDirection.Up else SwipeHoldDirection.Down
-                                                if (gestureCallback?.onSwipeHoldStart(downCol, downRow, holdDir) == true) {
+                                                if (canOfferHold && gestureCallback?.onSwipeHoldStart(downCol, downRow, holdDir) == true) {
                                                     swipeHoldDirection = holdDir
                                                     swipeHoldFlipAccum = 0f
                                                     gestureType = GestureType.SwipeHold
                                                 } else {
-                                                    gestureType = GestureType.Scroll
-                                                    touchScrollActive = true
+                                                    when (vertSwipeMode) {
+                                                        SingleTouchSwipeMode.SingleStepWithReversal -> {
+                                                            singleStepDirection = holdDir
+                                                            singleStepReverseAccum = 0f
+                                                            singleStepClassifiedOnThisEvent = true
+                                                            gestureType = GestureType.SingleStepSwipe
+                                                            touchScrollActive = true
+                                                            val scrollUp = holdDir == SwipeHoldDirection.Down
+                                                            val consumed =
+                                                                gestureCallback?.onScroll(downCol, downRow, scrollUp)
+                                                                    ?: false
+                                                            if (!consumed) {
+                                                                val scrollDir = if (scrollUp) 1 else -1
+                                                                screenState.scrollBy(scrollDir)
+                                                                coroutineScope.launch {
+                                                                    scrollOffset.snapTo(
+                                                                        screenState.scrollbackPosition * baseCharHeight,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+
+                                                        SingleTouchSwipeMode.TrackFingerByRowHeight -> {
+                                                            accumulatedScrollY = totalDy - dragAmount.y
+                                                            gestureType = GestureType.Scroll
+                                                            touchScrollActive = true
+                                                        }
+
+                                                        SingleTouchSwipeMode.Default -> {
+                                                            gestureType = GestureType.Scroll
+                                                            touchScrollActive = true
+                                                        }
+                                                    }
                                                 }
                                             }
                                         }
@@ -2686,15 +2831,14 @@ internal fun TerminalWithAccessibility(
 
                                     GestureType.Scroll -> {
                                         if (gestureCallback != null) {
-                                            // Quantized scroll: accumulate drag and fire the
-                                            // callback for each quantum crossed. The quantum is
-                                            // the host-scaled callbackScrollThreshold — coarser
-                                            // in swipe-arrows mode (#524), identical to
-                                            // scrollThreshold otherwise.
+                                            val rowQuantumMode =
+                                                vertSwipeMode == SingleTouchSwipeMode.TrackFingerByRowHeight
+                                            val quantum = if (rowQuantumMode) baseCharHeight else callbackScrollThreshold
                                             accumulatedScrollY += dragAmount.y
-                                            while (kotlin.math.abs(accumulatedScrollY) >= callbackScrollThreshold) {
+                                            while (kotlin.math.abs(accumulatedScrollY) >= quantum) {
                                                 val draggedUp = accumulatedScrollY < 0
-                                                accumulatedScrollY += if (draggedUp) callbackScrollThreshold else -callbackScrollThreshold
+                                                accumulatedScrollY += if (draggedUp) quantum else -quantum
+                                                rowQuantumStepsFired++
                                                 // Natural scrolling: finger down = scroll up (older content)
                                                 val scrollUp = !draggedUp
                                                 val col = (change.position.x / baseCharWidth).toInt()
@@ -2725,6 +2869,84 @@ internal fun TerminalWithAccessibility(
                                             val scrolledLines =
                                                 (newOffset / baseCharHeight).toInt()
                                             screenState.scrollBy(scrolledLines - screenState.scrollbackPosition)
+                                        }
+                                    }
+
+                                    GestureType.HorizontalScroll -> {
+                                        if (gestureCallback != null) {
+                                            val quantum = baseCharHeight
+                                            accumulatedScrollX += dragAmount.x
+                                            while (kotlin.math.abs(accumulatedScrollX) >= quantum) {
+                                                val draggedLeft = accumulatedScrollX < 0
+                                                accumulatedScrollX += if (draggedLeft) quantum else -quantum
+                                                rowQuantumStepsFired++
+                                                val scrollLeft = !draggedLeft
+                                                val col = (change.position.x / baseCharWidth).toInt()
+                                                    .coerceIn(0, screenState.snapshot.cols - 1)
+                                                val row = ((change.position.y + keyboardCoveredPx) / baseCharHeight).toInt()
+                                                    .coerceIn(0, screenState.snapshot.rows - 1)
+                                                gestureCallback.onHorizontalScroll(col, row, scrollLeft)
+                                            }
+                                        }
+                                    }
+
+                                    GestureType.SingleStepSwipe -> {
+                                        if (singleStepClassifiedOnThisEvent) {
+                                            singleStepClassifiedOnThisEvent = false
+                                        } else {
+                                            val axisDelta = when (singleStepDirection) {
+                                                SwipeHoldDirection.Up, SwipeHoldDirection.Down -> dragAmount.y
+                                                SwipeHoldDirection.Left, SwipeHoldDirection.Right -> dragAmount.x
+                                            }
+                                            val against = when (singleStepDirection) {
+                                                SwipeHoldDirection.Up, SwipeHoldDirection.Left -> axisDelta > 0f
+                                                SwipeHoldDirection.Down, SwipeHoldDirection.Right -> axisDelta < 0f
+                                            }
+                                            if (against) {
+                                                singleStepReverseAccum += kotlin.math.abs(axisDelta)
+                                                if (singleStepReverseAccum * singleStepReverseAccum > touchSlopSquared) {
+                                                    singleStepDirection = when (singleStepDirection) {
+                                                        SwipeHoldDirection.Up -> SwipeHoldDirection.Down
+                                                        SwipeHoldDirection.Down -> SwipeHoldDirection.Up
+                                                        SwipeHoldDirection.Left -> SwipeHoldDirection.Right
+                                                        SwipeHoldDirection.Right -> SwipeHoldDirection.Left
+                                                    }
+                                                    singleStepReverseAccum = 0f
+                                                    val col = (change.position.x / baseCharWidth).toInt()
+                                                        .coerceIn(0, screenState.snapshot.cols - 1)
+                                                    val row = ((change.position.y + keyboardCoveredPx) / baseCharHeight).toInt()
+                                                        .coerceIn(0, screenState.snapshot.rows - 1)
+                                                    when (singleStepDirection) {
+                                                        SwipeHoldDirection.Up, SwipeHoldDirection.Down -> {
+                                                            val scrollUp = singleStepDirection == SwipeHoldDirection.Down
+                                                            val consumed =
+                                                                gestureCallback?.onScroll(col, row, scrollUp)
+                                                                    ?: false
+                                                            if (!consumed) {
+                                                                val scrollDir = if (scrollUp) 1 else -1
+                                                                screenState.scrollBy(scrollDir)
+                                                                coroutineScope.launch {
+                                                                    scrollOffset.snapTo(
+                                                                        screenState.scrollbackPosition * baseCharHeight,
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+
+                                                        SwipeHoldDirection.Left, SwipeHoldDirection.Right -> {
+                                                            gestureCallback?.onHorizontalScroll(
+                                                                col,
+                                                                row,
+                                                                scrollLeft = singleStepDirection == SwipeHoldDirection.Right,
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            } else if (axisDelta != 0f) {
+                                                singleStepReverseAccum =
+                                                    (singleStepReverseAccum - kotlin.math.abs(axisDelta))
+                                                        .coerceAtLeast(0f)
+                                            }
                                         }
                                     }
 
@@ -2777,11 +2999,28 @@ internal fun TerminalWithAccessibility(
                             longPressJob.cancel()
                             callbackLongPressJob?.cancel()
                             edgeAutoScrollJob.cancel()
+                            if (gestureType != GestureType.Undetermined || isHorizontalDrag) {
+                                tapTracker.lastTimestamp = -1L
+                                tapTracker.lastUpTimestamp = -1L
+                            }
                             when (gestureType) {
                                 GestureType.Scroll -> {
                                     // Flush any remaining accumulated scroll that didn't
                                     // reach the threshold — ensures small flicks register.
-                                    if (gestureCallback != null && kotlin.math.abs(accumulatedScrollY) > callbackScrollThreshold / 3f) {
+                                    // In row-height quantum mode, only round up a sub-row
+                                    // flick when zero steps fired during the drag, so
+                                    // multi-row drags never jump an extra row on release.
+                                    val rowQuantumMode =
+                                        vertSwipeMode == SingleTouchSwipeMode.TrackFingerByRowHeight
+                                    val shouldFlush = gestureCallback != null && (
+                                        if (rowQuantumMode) {
+                                            rowQuantumStepsFired == 0 &&
+                                                kotlin.math.abs(accumulatedScrollY) >= baseCharHeight * 0.5f
+                                        } else {
+                                            kotlin.math.abs(accumulatedScrollY) > callbackScrollThreshold / 3f
+                                        }
+                                        )
+                                    if (gestureCallback != null && shouldFlush) {
                                         val scrollUp = accumulatedScrollY > 0 // natural: positive drag = scroll up
                                         val col = (down.position.x / baseCharWidth).toInt()
                                             .coerceIn(0, screenState.snapshot.cols - 1)
@@ -2825,6 +3064,20 @@ internal fun TerminalWithAccessibility(
                                                 scrollOffset.snapTo(0f)
                                             }
                                         }
+                                    }
+                                }
+
+                                GestureType.HorizontalScroll -> {
+                                    if (gestureCallback != null &&
+                                        rowQuantumStepsFired == 0 &&
+                                        kotlin.math.abs(accumulatedScrollX) >= baseCharHeight * 0.5f
+                                    ) {
+                                        val scrollLeft = accumulatedScrollX > 0
+                                        val col = (down.position.x / baseCharWidth).toInt()
+                                            .coerceIn(0, screenState.snapshot.cols - 1)
+                                        val row = ((down.position.y + keyboardCoveredPx) / baseCharHeight).toInt()
+                                            .coerceIn(0, screenState.snapshot.rows - 1)
+                                        gestureCallback.onHorizontalScroll(col, row, scrollLeft)
                                     }
                                 }
 
@@ -2916,22 +3169,16 @@ internal fun TerminalWithAccessibility(
                                         if (hyperlinkUrl != null) {
                                             onHyperlinkClick(hyperlinkUrl)
                                         } else {
-                                            // Give callback chance to handle tap (mouse mode)
-                                            val callbackHandled = gestureCallback?.onTap(tapCol, tapRow) == true
-
-                                            // Tap-to-position-cursor on an OSC 133 prompt input
-                                            // line: synthesise arrow-key dispatches so the
-                                            // shell's readline cursor lands at the tapped
-                                            // column. Only fires when not in mouse mode, the
-                                            // viewport is at the live bottom, and the cursor
-                                            // row's segments confirm we're between OSC 133;B
-                                            // and the next 133;D for that prompt. Focus still
-                                            // happens so the keyboard pops up for further
-                                            // typing; only the tap/double-tap callbacks are
-                                            // suppressed to avoid e.g. a fullscreen-toggle
-                                            // double-tap eating a quick double-click reposition.
-                                            val tapPositionedCursor = !callbackHandled &&
-                                                tapToPositionCursorOnPrompt &&
+                                            // Tap-to-position-cursor on an active prompt input
+                                            // line or REPL input box: synthesise arrow-key
+                                            // dispatches so the shell/REPL cursor lands at the
+                                            // tapped column. Runs before the mouse-mode tap
+                                            // callback so multiplexers like tmux (which enable
+                                            // mouse mode 1002 globally even when the active pane
+                                            // is a shell or inline TUI prompt like agy) do not
+                                            // swallow prompt cursor taps. Non-prompt taps fall
+                                            // through to gestureCallback?.onTap as usual.
+                                            val tapPositionedCursor = currentTapToPositionCursorOnPrompt &&
                                                 screenState.scrollbackPosition == 0 &&
                                                 dispatchTapToPositionCursor(
                                                     terminalEmulator,
@@ -2939,6 +3186,11 @@ internal fun TerminalWithAccessibility(
                                                     tapRow,
                                                     tapCol,
                                                 )
+
+                                            // Give callback chance to handle tap (mouse mode)
+                                            // when the tap was not consumed by prompt positioning.
+                                            val callbackHandled = !tapPositionedCursor &&
+                                                gestureCallback?.onTap(tapCol, tapRow) == true
 
                                             if (!callbackHandled) {
                                                 if (currentKeyboardEnabled) {
@@ -2964,8 +3216,11 @@ internal fun TerminalWithAccessibility(
                                         }
                                     }
                                     // Record tap for double-tap detection
-                                    tapTracker.lastTimestamp = down.uptimeMillis
-                                    tapTracker.lastPosition = down.position
+                                    if (!isHorizontalDrag && !inPinchCooldown && !callbackLongPressFired) {
+                                        tapTracker.lastTimestamp = down.uptimeMillis
+                                        tapTracker.lastUpTimestamp = upUptimeMillis
+                                        tapTracker.lastPosition = down.position
+                                    }
                                 }
 
                                 else -> {}
@@ -3131,25 +3386,29 @@ internal fun TerminalWithAccessibility(
                     if (selectionManager.mode != SelectionMode.NONE && !selectionManager.isSelecting) {
                         val range = selectionManager.selectionRange
                         if (range != null) {
-                            // Start handle
+                            // Start handle (only draw when its anchor row is in the viewport)
                             val startPosition = range.getStartPosition()
-                            drawSelectionHandle(
-                                row = startPosition.first,
-                                col = startPosition.second,
-                                charWidth = baseCharWidth,
-                                charHeight = baseCharHeight,
-                                pointingDown = false,
-                            )
+                            if (startPosition.first in 0 until screenState.snapshot.rows) {
+                                drawSelectionHandle(
+                                    row = startPosition.first,
+                                    col = startPosition.second,
+                                    charWidth = baseCharWidth,
+                                    charHeight = baseCharHeight,
+                                    pointingDown = false,
+                                )
+                            }
 
-                            // End handle
+                            // End handle (only draw when its anchor row is in the viewport)
                             val endPosition = range.getEndPosition()
-                            drawSelectionHandle(
-                                row = endPosition.first,
-                                col = endPosition.second,
-                                charWidth = baseCharWidth,
-                                charHeight = baseCharHeight,
-                                pointingDown = true,
-                            )
+                            if (endPosition.first in 0 until screenState.snapshot.rows) {
+                                drawSelectionHandle(
+                                    row = endPosition.first,
+                                    col = endPosition.second,
+                                    charWidth = baseCharWidth,
+                                    charHeight = baseCharHeight,
+                                    pointingDown = true,
+                                )
+                            }
                         }
                     }
                 } // end translate(top = -keyboardCoveredPx)
@@ -3203,9 +3462,14 @@ internal fun TerminalWithAccessibility(
             val range = selectionManager.selectionRange
             if (range != null) {
                 val endPosition = range.getEndPosition()
-                val buttonRowWidthPx = with(density) {
+                var measuredRowWidthPx by remember { mutableIntStateOf(0) }
+                val minButtonRowWidthPx = with(density) {
                     selectionOverlayRowWidth(hasPaste = onPasteRequest != null).toPx()
                 }
+                val buttonRowWidthPx = effectiveSelectionOverlayRowWidthPx(
+                    minRowWidthPx = minButtonRowWidthPx,
+                    measuredRowWidthPx = measuredRowWidthPx,
+                )
                 val buttonX = clampSelectionOverlayX(
                     rawX = endPosition.second * baseCharWidth,
                     rowWidthPx = buttonRowWidthPx,
@@ -3230,125 +3494,140 @@ internal fun TerminalWithAccessibility(
                 var overflowMenuExpanded by remember { mutableStateOf(false) }
 
                 Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
                     modifier = Modifier
+                        .onSizeChanged { measuredRowWidthPx = it.width }
                         .offset(
                             x = with(density) { buttonX.toDp() },
                             y = with(density) { buttonY.toDp() },
                         ),
                 ) {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FloatingActionButton(
+                        onClick = {
+                            val selectedText =
+                                selectionManager.getSelectedText(screenState.snapshot, screenState.scrollbackPosition)
+                            // Only write when there is something to write.
+                            // getSelectedText returns "" when the selection's
+                            // rows have drifted out of the snapshot (new output
+                            // between long-press and Copy), and setText with an
+                            // empty string would clobber the user's previous
+                            // clipboard content (#639).
+                            if (selectedText.isNotEmpty()) {
+                                clipboardManager.setText(AnnotatedString(selectedText))
+                            }
+                            selectionManager.clearSelection()
+                        },
+                        modifier = Modifier
+                            .height(COPY_BUTTON_SIZE)
+                            .defaultMinSize(minWidth = COPY_BUTTON_SIZE),
+                        containerColor = Color.White,
+                        contentColor = Color.Black,
+                    ) {
+                        Text(
+                            text = stringResource(R.string.terminal_selection_copy),
+                            style = MaterialTheme.typography.labelSmall,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = COPY_BUTTON_HORIZONTAL_PADDING),
+                        )
+                    }
+
+                    Box {
+                        val moreOptionsLabel = stringResource(R.string.terminal_selection_more_options_description)
                         FloatingActionButton(
                             onClick = {
-                                val selectedText =
-                                    selectionManager.getSelectedText(screenState.snapshot, screenState.scrollbackPosition)
-                                // Only write when there is something to write.
-                                // getSelectedText returns "" when the selection's
-                                // rows have drifted out of the snapshot (new output
-                                // between long-press and Copy), and setText with an
-                                // empty string would clobber the user's previous
-                                // clipboard content (#639).
-                                if (selectedText.isNotEmpty()) {
-                                    clipboardManager.setText(AnnotatedString(selectedText))
+                                overflowMenuExpanded = true
+                                if (shouldShowIme) {
+                                    scope.launch {
+                                        delay(IME_SHOW_DELAY_MS)
+                                        imeInputView?.showIme()
+                                    }
                                 }
-                                selectionManager.clearSelection()
                             },
-                            modifier = Modifier.size(COPY_BUTTON_SIZE),
+                            modifier = Modifier
+                                .size(COPY_BUTTON_SIZE)
+                                .semantics {
+                                    contentDescription = moreOptionsLabel
+                                    role = Role.Button
+                                },
                             containerColor = Color.White,
                             contentColor = Color.Black,
                         ) {
-                            Text(stringResource(R.string.terminal_selection_copy), style = MaterialTheme.typography.labelSmall)
+                            Text(stringResource(R.string.terminal_selection_more_options), style = MaterialTheme.typography.labelSmall)
                         }
 
-                        Box {
-                            val moreOptionsLabel = stringResource(R.string.terminal_selection_more_options_description)
-                            FloatingActionButton(
-                                onClick = {
-                                    overflowMenuExpanded = true
-                                    if (shouldShowIme) {
-                                        scope.launch {
-                                            delay(IME_SHOW_DELAY_MS)
-                                            imeInputView?.showIme()
-                                        }
+                        DropdownMenu(
+                            expanded = overflowMenuExpanded,
+                            onDismissRequest = {
+                                overflowMenuExpanded = false
+                                if (shouldShowIme) {
+                                    scope.launch {
+                                        delay(IME_SHOW_DELAY_MS)
+                                        imeInputView?.showIme()
                                     }
-                                },
-                                modifier = Modifier
-                                    .size(COPY_BUTTON_SIZE)
-                                    .semantics {
-                                        contentDescription = moreOptionsLabel
-                                        role = Role.Button
-                                    },
-                                containerColor = Color.White,
-                                contentColor = Color.Black,
-                            ) {
-                                Text(stringResource(R.string.terminal_selection_more_options), style = MaterialTheme.typography.labelSmall)
-                            }
-
-                            DropdownMenu(
-                                expanded = overflowMenuExpanded,
-                                onDismissRequest = {
-                                    overflowMenuExpanded = false
-                                    if (shouldShowIme) {
-                                        scope.launch {
-                                            delay(IME_SHOW_DELAY_MS)
-                                            imeInputView?.showIme()
-                                        }
-                                    }
-                                },
-                            ) {
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.terminal_selection_select_all)) },
-                                    onClick = {
-                                        selectionController.selectAll()
-                                        overflowMenuExpanded = false
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.terminal_selection_share)) },
-                                    onClick = {
-                                        val selectedText = selectionManager.getSelectedText(
-                                            screenState.snapshot,
-                                            screenState.scrollbackPosition,
-                                        )
-                                        val intent = Intent(Intent.ACTION_SEND).apply {
-                                            type = "text/plain"
-                                            putExtra(Intent.EXTRA_TEXT, selectedText)
-                                            if (context !is Activity) {
-                                                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                                            }
-                                        }
-                                        try {
-                                            context.startActivity(Intent.createChooser(intent, null))
-                                        } catch (_: android.content.ActivityNotFoundException) {
-                                            // No app available to handle the share intent; silently ignore
-                                        }
-                                        overflowMenuExpanded = false
-                                    },
-                                )
-                                if (onPasteRequest != null) {
-                                    DropdownMenuItem(
-                                        text = { Text(stringResource(R.string.terminal_selection_paste)) },
-                                        onClick = {
-                                            selectionManager.clearSelection()
-                                            onPasteRequest()
-                                            overflowMenuExpanded = false
-                                        },
-                                    )
                                 }
-                                DropdownMenuItem(
-                                    text = {
-                                        val modeLabel = when (selectionManager.mode) {
-                                            SelectionMode.CHARACTER -> stringResource(R.string.terminal_selection_mode_character)
-                                            SelectionMode.WORD -> stringResource(R.string.terminal_selection_mode_word)
-                                            else -> stringResource(R.string.terminal_selection_mode_line)
+                            },
+                        ) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.terminal_selection_select_all)) },
+                                onClick = {
+                                    selectionController.selectAll()
+                                    overflowMenuExpanded = false
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.terminal_selection_select_all_visible)) },
+                                onClick = {
+                                    selectionController.selectAllVisible()
+                                    overflowMenuExpanded = false
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.terminal_selection_share)) },
+                                onClick = {
+                                    val selectedText = selectionManager.getSelectedText(
+                                        screenState.snapshot,
+                                        screenState.scrollbackPosition,
+                                    )
+                                    val intent = Intent(Intent.ACTION_SEND).apply {
+                                        type = "text/plain"
+                                        putExtra(Intent.EXTRA_TEXT, selectedText)
+                                        if (context !is Activity) {
+                                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                                         }
-                                        Text(modeLabel)
-                                    },
+                                    }
+                                    try {
+                                        context.startActivity(Intent.createChooser(intent, null))
+                                    } catch (_: android.content.ActivityNotFoundException) {
+                                        // No app available to handle the share intent; silently ignore
+                                    }
+                                    overflowMenuExpanded = false
+                                },
+                            )
+                            if (onPasteRequest != null) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.terminal_selection_paste)) },
                                     onClick = {
-                                        selectionController.toggleSelectionMode()
-                                        // Keep menu open for easy cycling
+                                        selectionManager.clearSelection()
+                                        onPasteRequest()
+                                        overflowMenuExpanded = false
                                     },
                                 )
                             }
+                            DropdownMenuItem(
+                                text = {
+                                    val modeLabel = when (selectionManager.mode) {
+                                        SelectionMode.CHARACTER -> stringResource(R.string.terminal_selection_mode_character)
+                                        SelectionMode.WORD -> stringResource(R.string.terminal_selection_mode_word)
+                                        else -> stringResource(R.string.terminal_selection_mode_line)
+                                    }
+                                    Text(modeLabel)
+                                },
+                                onClick = {
+                                    selectionController.toggleSelectionMode()
+                                    // Keep menu open for easy cycling
+                                },
+                            )
                         }
                     }
                     if (onPasteRequest != null) {
@@ -3357,11 +3636,19 @@ internal fun TerminalWithAccessibility(
                                 selectionManager.clearSelection()
                                 onPasteRequest()
                             },
-                            modifier = Modifier.size(COPY_BUTTON_SIZE),
+                            modifier = Modifier
+                                .height(COPY_BUTTON_SIZE)
+                                .defaultMinSize(minWidth = COPY_BUTTON_SIZE),
                             containerColor = Color.White,
                             contentColor = Color.Black,
                         ) {
-                            Text(stringResource(R.string.terminal_selection_paste), style = MaterialTheme.typography.labelSmall)
+                            Text(
+                                text = stringResource(R.string.terminal_selection_paste),
+                                style = MaterialTheme.typography.labelSmall,
+                                maxLines = 1,
+                                softWrap = false,
+                                modifier = Modifier.padding(horizontal = COPY_BUTTON_HORIZONTAL_PADDING),
+                            )
                         }
                     }
                 }
@@ -3460,35 +3747,93 @@ private fun DrawScope.drawLine(
     val behindBackground = line.images.filter { it.z < -1_073_741_824 }
     behindBackground.forEach { it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight) }
 
-    // Per-column left edges, computed once for both passes. A shared mutable
-    // running offset made the text pass start where the background pass ended
-    // when the line render was split for the image bands — every glyph drew
-    // past the viewport's right edge and text vanished while cell colours
-    // stayed put. Both passes read this one array instead.
-    val cellLeft = FloatArray(line.cells.size + 1)
-    for (i in line.cells.indices) {
-        cellLeft[i + 1] = cellLeft[i] + charWidth * line.cells[i].width
+    // Selected column interval for this row (inclusive bounds), computed once
+    // per row from the same SelectionRange semantics as the old per-cell
+    // isCellSelected(row, col, line) — see SelectionManager.kt.
+    val selStart: Int
+    val selEnd: Int
+    val selRange = selectionManager.selectionRange
+    val selMode = selectionManager.mode
+    if (selRange != null && selMode == SelectionMode.LINE) {
+        val minRow = minOf(selRange.startRow, selRange.endRow)
+        val maxRow = maxOf(selRange.startRow, selRange.endRow)
+        if (row in minRow..maxRow) {
+            selStart = 0
+            selEnd = line.cellCount - 1
+        } else {
+            selStart = -1
+            selEnd = -2
+        }
+    } else if (selRange != null &&
+        (selMode == SelectionMode.CHARACTER || selMode == SelectionMode.WORD)
+    ) {
+        val minRow = minOf(selRange.startRow, selRange.endRow)
+        val maxRow = maxOf(selRange.startRow, selRange.endRow)
+        var lo = -1
+        var hi = -2
+        if (row in minRow..maxRow) {
+            val last = lastContentColRuns(line)
+            if (selRange.startRow == selRange.endRow) {
+                lo = minOf(selRange.startCol, selRange.endCol)
+                hi = maxOf(selRange.startCol, selRange.endCol)
+            } else {
+                lo = when (row) {
+                    minRow -> if (selRange.startRow < selRange.endRow) selRange.startCol else selRange.endCol
+                    else -> 0
+                }
+                hi = when (row) {
+                    maxRow -> if (selRange.startRow < selRange.endRow) selRange.endCol else selRange.startCol
+                    else -> last
+                }
+            }
+            hi = minOf(hi, last)
+            if (hi < lo) {
+                lo = -1
+                hi = -2
+            }
+        }
+        selStart = lo
+        selEnd = hi
+    } else {
+        selStart = -1
+        selEnd = -2
     }
 
-    // Background rectangles
-    line.cells.forEachIndexed { col, cell ->
-        val cellWidth = charWidth * cell.width
-
-        // Check if this cell is selected
-        val isSelected = selectionManager.isCellSelected(row, col, line)
-
-        // Determine background colors (handle reverse video and selection)
-        val bgColor = if (cell.reverse) cell.fgColor else cell.bgColor
-
-        // Draw background (with selection highlight)
-        val finalBgColor = if (isSelected) selectionBackgroundColor else bgColor
-        if (finalBgColor != defaultBg || isSelected) {
-            drawRect(
-                color = finalBgColor,
-                topLeft = Offset(cellLeft[col], y),
-                size = Size(cellWidth, charHeight),
-            )
+    // Background rectangles — one rect per run (style is uniform per run,
+    // including reverse video), split only where the selection intersects.
+    var x = 0f
+    var runStartCol = 0
+    for (run in line.runs) {
+        val runEndCol = runStartCol + run.cellCount
+        val runWidthPx = runPxWidth(run, charWidth, 0, run.cellCount)
+        val s = run.style
+        val baseBg = if (s.reverse) {
+            ColorCache.get(s.fgRed, s.fgGreen, s.fgBlue)
+        } else {
+            ColorCache.get(s.bgRed, s.bgGreen, s.bgBlue)
         }
+
+        val sStart = maxOf(runStartCol, selStart)
+        val sEnd = minOf(runEndCol - 1, selEnd)
+        if (sStart <= sEnd) {
+            val selPxStart = x + runPxWidth(run, charWidth, 0, sStart - runStartCol)
+            val selPxEnd = x + runPxWidth(run, charWidth, 0, sEnd - runStartCol + 1)
+            if (sStart > runStartCol && baseBg != defaultBg) {
+                drawRect(baseBg, Offset(x, y), Size(selPxStart - x, charHeight))
+            }
+            drawRect(
+                color = selectionBackgroundColor,
+                topLeft = Offset(selPxStart, y),
+                size = Size(selPxEnd - selPxStart, charHeight),
+            )
+            if (sEnd < runEndCol - 1 && baseBg != defaultBg) {
+                drawRect(baseBg, Offset(selPxEnd, y), Size(x + runWidthPx - selPxEnd, charHeight))
+            }
+        } else if (baseBg != defaultBg) {
+            drawRect(baseBg, Offset(x, y), Size(runWidthPx, charHeight))
+        }
+        x += runWidthPx
+        runStartCol = runEndCol
     }
 
     // Inline images drawn above the background rectangles but below the text
@@ -3496,74 +3841,322 @@ private fun DrawScope.drawLine(
         it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight)
     }
 
-    // Text
-    line.cells.forEachIndexed { col, cell ->
-        val cellWidth = charWidth * cell.width
+    // Text — iterates runs directly. Runs are split into spans only at
+    // selection / hyperlink boundaries; the fast path (no combining chars,
+    // no double-width cells, underline <= 1) draws each span with a single
+    // drawText call and never materializes per-cell objects.
+    val hyperSpans = hyperlinkSpans(line, autoDetectUrls, isUrlContinuation, urlContinuationEndCol)
+    x = 0f
+    runStartCol = 0
+    for (run in line.runs) {
+        val n = run.cellCount
+        val s = run.style
 
-        // Check if this cell is selected
-        val isSelected = selectionManager.isCellSelected(row, col, line)
+        // Kitty placeholder runs (#583) are drawn via line.images, not text.
+        if (run.imageId != 0L) {
+            x += runPxWidth(run, charWidth, 0, n)
+            runStartCol += n
+            continue
+        }
 
-        // Check if this cell is part of a hyperlink.
-        // For URL continuation rows, only underline the leading URL-safe
-        // prefix (spaces are allowed at the left/right terminal margins
-        // where wrapping occurs, but a mid-line space ends the URL).
-        val isHyperlink = line.getHyperlinkUrlAt(col, autoDetectUrls) != null ||
-            (isUrlContinuation && col < urlContinuationEndCol)
+        val baseFg = if (s.reverse) {
+            ColorCache.get(s.bgRed, s.bgGreen, s.bgBlue)
+        } else {
+            ColorCache.get(s.fgRed, s.fgGreen, s.fgBlue)
+        }
 
-        // Determine colors (handle reverse video and selection)
-        val baseFgColor = if (cell.reverse) cell.bgColor else cell.fgColor
+        if (run.widths != null || run.combining != null || s.underline >= 2 || runHasFormatControls(run)) {
+            // Per-cell path for the rare cases (double-width, combining,
+            // double/curly underline) — preserves the old rendering exactly
+            // without allocating Cell objects.
+            var px = x
+            for (i in 0 until n) {
+                val col = runStartCol + i
+                val cellWidth = charWidth * run.widthAt(i)
+                val ch = run.text[i]
+                val combining = run.combiningAt(i)
+                val glyph = renderableRunText(ch, combining)
+                if (glyph != null) {
+                    val isSelected = col in selStart..selEnd
+                    val fgColor = if (isSelected) selectionForegroundColor else baseFg
+                    val isHyperlink = hyperSpans.any { col in it.start until it.end }
 
-        // Draw character
-        if ((cell.char != ' ' || cell.combiningChars.isNotEmpty()) && !cell.isImagePlaceholder) {
-            val text = buildString {
-                append(cell.char)
-                cell.combiningChars.forEach { append(it) }
+                    textPaint.color = fgColor.toArgb()
+                    textPaint.isFakeBoldText = s.bold
+                    textPaint.textSkewX = if (s.italic) -0.25f else 0f
+                    textPaint.isUnderlineText = s.underline == 1 || isHyperlink
+                    textPaint.isStrikeThruText = s.strike
+
+                    drawContext.canvas.nativeCanvas.drawText(
+                        glyph,
+                        px,
+                        y + charBaseline,
+                        textPaint,
+                    )
+
+                    if (s.underline == 2) {
+                        drawDoubleUnderline(
+                            x = px,
+                            y = y + charBaseline,
+                            width = cellWidth,
+                            color = fgColor,
+                        )
+                    }
+
+                    if (s.underline == 3) {
+                        drawCurlyUnderline(
+                            x = px,
+                            y = y + charBaseline,
+                            width = cellWidth,
+                            charWidth = charWidth,
+                            color = fgColor,
+                        )
+                    }
+                }
+                px += cellWidth
             }
-
-            // Force high contrast for text on the selection background
-            val fgColor = if (isSelected) selectionForegroundColor else baseFgColor
-
-            // Configure text paint for this cell
-            textPaint.color = fgColor.toArgb()
-            textPaint.isFakeBoldText = cell.bold
-            textPaint.textSkewX = if (cell.italic) -0.25f else 0f
-            // Underline if cell has underline OR if it's a hyperlink
-            textPaint.isUnderlineText = cell.underline == 1 || isHyperlink
-            textPaint.isStrikeThruText = cell.strike
-
-            // Draw text
-            drawContext.canvas.nativeCanvas.drawText(
-                text,
-                cellLeft[col],
-                y + charBaseline,
-                textPaint,
+        } else {
+            // Fast path: all width-1 cells, no combining, underline <= 1.
+            // Split into spans at selection / hyperlink boundaries; each span
+            // is drawn with one drawText (or word-split when underline or
+            // strike is active, so lines never cross spaces — per-cell
+            // fidelity). No Cell objects are ever created here.
+            val runEndCol = runStartCol + n
+            val spans: List<Int> = runSpanBoundaries(
+                runStartCol = runStartCol,
+                runEndCol = runEndCol,
+                selStart = selStart,
+                selEnd = selEnd,
+                hyperSpans = hyperSpans,
             )
-
-            // Draw double underline if needed
-            if (cell.underline == 2) {
-                drawDoubleUnderline(
-                    x = cellLeft[col],
-                    y = y + charBaseline,
-                    width = cellWidth,
-                    color = fgColor,
-                )
-            }
-
-            // Draw curly underline if needed
-            if (cell.underline == 3) {
-                drawCurlyUnderline(
-                    x = cellLeft[col],
-                    y = y + charBaseline,
-                    width = cellWidth,
-                    charWidth = charWidth,
-                    color = fgColor,
-                )
+            val text = run.text
+            for (si in 0 until spans.size - 1) {
+                val a = spans[si]
+                val b = spans[si + 1]
+                if (b <= a) continue
+                val relA = a - runStartCol
+                val relB = b - runStartCol
+                val isSelected = a in selStart..selEnd
+                val isHyperlink = hyperSpans.any { a >= it.start && a < it.end }
+                val underlined = s.underline == 1 || isHyperlink
+                if (underlined || s.strike) {
+                    var i = relA
+                    while (i < relB) {
+                        val wordStart = i
+                        while (i < relB && text[i] != ' ') i++
+                        if (i > wordStart) {
+                            drawRunGlyphSpan(
+                                run = run,
+                                spanStartCol = wordStart,
+                                spanEndCol = i,
+                                xRunPx = x,
+                                baseFg = baseFg,
+                                style = s,
+                                selected = isSelected,
+                                underlined = underlined,
+                                y = y,
+                                charBaseline = charBaseline,
+                                charWidth = charWidth,
+                                textPaint = textPaint,
+                                selectionForegroundColor = selectionForegroundColor,
+                            )
+                        }
+                        while (i < relB && text[i] == ' ') i++
+                    }
+                } else if (hasInk(text, relA, relB)) {
+                    drawRunGlyphSpan(
+                        run = run,
+                        spanStartCol = relA,
+                        spanEndCol = relB,
+                        xRunPx = x,
+                        baseFg = baseFg,
+                        style = s,
+                        selected = isSelected,
+                        underlined = underlined,
+                        y = y,
+                        charBaseline = charBaseline,
+                        charWidth = charWidth,
+                        textPaint = textPaint,
+                        selectionForegroundColor = selectionForegroundColor,
+                    )
+                }
             }
         }
+        x += runPxWidth(run, charWidth, 0, n)
+        runStartCol += n
     }
 
     // Inline images drawn above the text pass
     line.images.filter { it.z >= 0 }.forEach { it.draw(drawContext.canvas.nativeCanvas, row, charWidth, charHeight) }
+}
+
+/**
+ * Column boundaries that split a run into draw spans (half-open intervals
+ * between consecutive entries). The run edges are ALWAYS present so text
+ * outside a selection or hyperlink is still drawn — without them a selection
+ * intersecting the run left only the selection's two points as boundaries and
+ * the unselected text was never drawn (hd7 bug: text disappeared while
+ * selecting, revealing only the selected part). Returns a sorted list within
+ * [runStartCol, runEndCol].
+ */
+internal fun runSpanBoundaries(
+    runStartCol: Int,
+    runEndCol: Int,
+    selStart: Int,
+    selEnd: Int,
+    hyperSpans: List<ColSpan>,
+): List<Int> {
+    val boundaries = ArrayList<Int>(6)
+    boundaries.add(runStartCol)
+    boundaries.add(runEndCol)
+    if (selEnd >= runStartCol && selStart <= runEndCol - 1) {
+        boundaries.add(maxOf(runStartCol, selStart))
+        boundaries.add(minOf(runEndCol, selEnd + 1))
+    }
+    for (sp in hyperSpans) {
+        val a = maxOf(runStartCol, sp.start)
+        val b = minOf(runEndCol, sp.end)
+        if (a < b) {
+            boundaries.add(a)
+            boundaries.add(b)
+        }
+    }
+    return boundaries.sorted().map { it.coerceIn(runStartCol, runEndCol) }.distinct()
+}
+
+/** Half-open hyperlink column spans for a row: OSC 8 segments + auto-detected URLs + URL continuation prefix, merged. */
+private fun hyperlinkSpans(
+    line: TerminalLine,
+    autoDetectUrls: Boolean,
+    isUrlContinuation: Boolean,
+    urlContinuationEndCol: Int,
+): List<ColSpan> {
+    val out = ArrayList<ColSpan>(4)
+    for (seg in line.semanticSegments) {
+        if (seg.semanticType == SemanticType.HYPERLINK && seg.endCol > seg.startCol) {
+            out.add(ColSpan(seg.startCol, seg.endCol))
+        }
+    }
+    if (autoDetectUrls) {
+        for ((s, e) in line.autoDetectedUrls) {
+            if (e > s) out.add(ColSpan(s, e))
+        }
+    }
+    if (isUrlContinuation && urlContinuationEndCol > 0) {
+        out.add(ColSpan(0, urlContinuationEndCol))
+    }
+    if (out.size <= 1) return out
+    out.sortBy { it.start }
+    val merged = ArrayList<ColSpan>(out.size)
+    var cur = out[0]
+    for (i in 1 until out.size) {
+        val next = out[i]
+        if (next.start <= cur.end) {
+            if (next.end > cur.end) cur = ColSpan(cur.start, next.end)
+        } else {
+            merged.add(cur)
+            cur = next
+        }
+    }
+    merged.add(cur)
+    return merged
+}
+
+/** Half-open column range [start, end). */
+internal data class ColSpan(val start: Int, val end: Int)
+
+/** True when the run carries Unicode format controls that must not be
+ * drawn (mirror of [isNonRenderingFormatCodepoint] over run storage). Such
+ * runs degrade to the per-cell path, where [renderableRunText] filters
+ * them out, so the fast span path never paints a .notdef box
+ * (upstream fix 20d53ab5).
+ */
+private fun runHasFormatControls(run: LineRun): Boolean {
+    for (ch in run.text) {
+        if (isNonRenderingFormatCodepoint(ch.code)) return true
+    }
+    val c = run.combining ?: return false
+    for (list in c) {
+        for (ch in list) {
+            if (isNonRenderingFormatCodepoint(ch.code)) return true
+        }
+    }
+    return false
+}
+
+/** True when the run's text has any non-space glyph in [from, toExclusive]. */
+private fun hasInk(text: String, from: Int, toExclusive: Int): Boolean {
+    for (i in from until toExclusive) {
+        if (text[i] != ' ') return true
+    }
+    return false
+}
+
+/** Pixel width of a run's cell range [from, toExclusive). O(1) when all cells are width 1. */
+private fun runPxWidth(run: LineRun, charWidth: Float, from: Int, toExclusive: Int): Float {
+    val w = run.widths
+    if (w == null) return (toExclusive - from) * charWidth
+    var sum = 0f
+    for (i in from until toExclusive) {
+        sum += charWidth * (w[i].toInt() and 0xFF)
+    }
+    return sum
+}
+
+/** Index of the last non-blank cell of a line, scanned over runs (no cell materialization). */
+private fun lastContentColRuns(line: TerminalLine): Int {
+    if (line.runs.isEmpty()) return 0
+    var col = line.cellCount - 1
+    var runIdx = line.runs.lastIndex
+    while (runIdx >= 0) {
+        val run = line.runs[runIdx]
+        var local = run.text.lastIndex
+        while (local >= 0) {
+            val ch = run.text[local]
+            val blank = (ch == ' ' || ch == '\u0000') && run.combiningAt(local).isEmpty()
+            if (!blank) return col
+            local--
+            col--
+        }
+        runIdx--
+    }
+    return 0
+}
+
+/**
+ * Draw one glyph span of a fast-path run (all width-1 cells, no combining):
+ * a single drawText over [spanStartCol, spanEndCol) with the run's style.
+ */
+private fun DrawScope.drawRunGlyphSpan(
+    run: LineRun,
+    spanStartCol: Int,
+    spanEndCol: Int,
+    xRunPx: Float,
+    baseFg: Color,
+    style: RunStyle,
+    selected: Boolean,
+    underlined: Boolean,
+    y: Float,
+    charBaseline: Float,
+    charWidth: Float,
+    textPaint: TextPaint,
+    selectionForegroundColor: Color,
+) {
+    val fg = if (selected) selectionForegroundColor else baseFg
+    textPaint.color = fg.toArgb()
+    textPaint.isFakeBoldText = style.bold
+    textPaint.textSkewX = if (style.italic) -0.25f else 0f
+    textPaint.isUnderlineText = underlined
+    textPaint.isStrikeThruText = style.strike
+    // widths are null on the fast path: one char == one cell
+    drawContext.canvas.nativeCanvas.drawText(
+        run.text,
+        spanStartCol,
+        spanEndCol,
+        xRunPx + spanStartCol * charWidth,
+        y + charBaseline,
+        textPaint,
+    )
 }
 
 /**
@@ -3913,13 +4506,14 @@ internal fun applyHandleDrag(
  * Check if a touch position is near a selection handle.
  * Returns (touchingStart, touchingEnd).
  */
-private fun isTouchingHandle(
+internal fun isTouchingHandle(
     touchPos: Offset,
     range: SelectionRange,
     charWidth: Float,
     charHeight: Float,
     hitRadius: Float = HANDLE_HIT_RADIUS,
     keyboardCoveredPx: Float = 0f,
+    rows: Int = Int.MAX_VALUE,
 ): Pair<Boolean, Boolean> {
     // Handle circles are drawn offset from the character edge by their radius (~12dp).
     // Start handle points up (circle above the character top),
@@ -3941,9 +4535,12 @@ private fun isTouchingHandle(
     val distToStart = (contentTouch - startPos).getDistance()
     val distToEnd = (contentTouch - endPos).getDistance()
 
+    val startVisible = range.startRow in 0 until rows
+    val endVisible = range.endRow in 0 until rows
+
     return Pair(
-        distToStart < hitRadius,
-        distToEnd < hitRadius,
+        startVisible && distToStart < hitRadius,
+        endVisible && distToEnd < hitRadius,
     )
 }
 
