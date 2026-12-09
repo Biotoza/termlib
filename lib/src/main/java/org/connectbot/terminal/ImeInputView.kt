@@ -137,6 +137,12 @@ internal class ImeInputView(
      * terminal UI to render a floating composer overlay near the cursor
      * instead of projecting the partial text inline into the terminal.
      * Never null; never empty+non-empty transitions spuriously.
+     *
+     * The overlay container is now vestigial: every mode composes eagerly
+     * into the terminal (see [TerminalInputConnection.setComposingText]), so
+     * this stays empty in practice. It is kept — wired up, but unused — only
+     * so a future CJK mode can park romaji/candidate text in the overlay
+     * again without re-plumbing the UI.
      */
     private val _composingText = MutableStateFlow("")
     val composingText: StateFlow<String> = _composingText.asStateFlow()
@@ -844,18 +850,33 @@ internal class ImeInputView(
             // any stale control-combo guard so a later commit isn't skipped.
             eagerControlText = ""
 
-            super.setComposingText(text, newCursorPosition)
-
-            // Floating-composer model (fullEditor): the in-flight composition
-            // lives in an overlay, never in the terminal. Crucial for CJK
-            // (romaji → kanji conversion used to flicker the terminal with
-            // backspace+rewrite each candidate) and for high-latency
-            // transports (mosh, ET) where those round-trips were slow.
-            // Bytes hit the remote shell only on commitText().
-            if (newText != composingText) {
+            // Eager model (fullEditor): the word is typed into the terminal
+            // as it is composed, exactly like Secure mode above, instead of
+            // being parked in an overlay and flushed on commit. SwiftKey
+            // drove three bugs out of the old overlay model in this mode —
+            // a delete loop (backspaces went to the shell but the IME's
+            // mirror never shrank), a visible blue composition container,
+            // and a swallowed sticky Alt. Typing eagerly keeps the terminal
+            // and the IME's mirror in lockstep, so none of them can happen.
+            //
+            // The overlay state (_composingText) is deliberately NOT updated
+            // here: nothing is parked in the container any more.
+            if (pendingReplacementLength > 0) {
+                // The region the IME is composing over is ALREADY in the
+                // terminal (a committed word re-marked via setComposingRegion
+                // for autocorrect). There is nothing to type for the
+                // composition itself — the terminal already holds the text
+                // this will replace — so only track it; commitText applies
+                // the delta.
                 composingText = newText
-                _composingText.value = newText
+                super.setComposingText(text, newCursorPosition)
+                notifyImeSelection()
+                return true
             }
+
+            applyComposingDelta(composingText, newText)
+            composingText = newText
+            super.setComposingText(text, newCursorPosition)
             notifyImeSelection()
             return true
         }
@@ -902,28 +923,13 @@ internal class ImeInputView(
             )
             super.finishComposingText()
 
-            if (pendingReplacementLength > 0 && composingText.isNotEmpty()) {
-                // Replacement confirmed via finishComposingText (rather than
-                // commitText): the IME marked a region as composing then
-                // laid down a new composition on top. Some keyboards
-                // (Gboard's English autocorrect in particular) then fire
-                // finishComposingText to accept it, never a commitText. If
-                // we just clear state here the correction vanishes — apply
-                // it now. (fullEditor path; Secure mode has already committed
-                // each char via setComposingText.)
-                sendBackspaces(pendingReplacementLength)
-                sendTextInput(composingText)
-            } else if (fullEditor && composingText.isNotEmpty()) {
-                // #298 (agross): in fullEditor mode the composition lives only
-                // in the floating overlay and reaches the shell on commitText —
-                // which never comes when the IME accepts the line via
-                // finishComposingText + Enter key event. finishComposingText
-                // means "the composed text IS the final text": send it now, or
-                // the line is lost and the Enter lands on an empty prompt (the
-                // shell just draws a new prompt and the typing accumulates).
-                // Secure mode is excluded — it already eager-sent every char.
-                sendTextInput(composingText)
-            }
+            // Eager model: every composed char already reached the terminal
+            // via setComposingText -> applyComposingDelta, so there is
+            // nothing left to send here. The old fullEditor paths
+            // (sendBackspaces(pendingReplacementLength) + sendTextInput, and
+            // the bare sendTextInput(composingText) of #298) re-sent text the
+            // shell already had — which is exactly the delete/commit loop
+            // SwiftKey exhibited. Just drop the composition state.
 
             composingText = ""
             if (fullEditor) {
@@ -1058,14 +1064,22 @@ internal class ImeInputView(
             val bounded = leftLength.coerceIn(0, MAX_DELETE_SURROUNDING)
 
             // If a composition is in flight, the IME is trying to delete part of
-            // ITS composition (e.g. user pressed backspace while composing). The
-            // composition lives only in the floating overlay, never in the
-            // terminal, so we must NOT send DEL keys to the shell — just shrink
-            // our tracker and let the overlay follow.
+            // ITS composition (e.g. user pressed backspace while composing).
+            // Eager model: those chars ARE in the terminal, so the deletion has
+            // to reach the shell — otherwise the IME's mirror shrinks while the
+            // terminal keeps the text, the IME re-composes the deleted chars,
+            // and SwiftKey falls into a delete loop. Send the backspaces and
+            // shrink our tracker to match.
             if (composingText.isNotEmpty()) {
                 val newLength = (composingText.length - bounded).coerceAtLeast(0)
+                sendBackspaces(bounded)
                 composingText = composingText.substring(0, newLength)
-                _composingText.value = composingText
+                if (pendingReplacementLength > 0) {
+                    // Part of the region we were about to replace is gone
+                    // already; don't let a later commit erase it twice.
+                    pendingReplacementLength =
+                        (pendingReplacementLength - bounded).coerceAtLeast(0)
+                }
                 super.deleteSurroundingText(leftLength, rightLength)
                 notifyImeSelection()
                 return true
@@ -1447,9 +1461,12 @@ internal class ImeInputView(
             }
 
             if (committedText.isNotEmpty()) {
-                // The floating-composer model never projects the in-flight
-                // composition into the terminal, so there is nothing to erase
-                // here — just dispatch the final committed text.
+                // Eager model: an in-flight composition has already been typed
+                // into the terminal by setComposingText, so the final commit
+                // must only reconcile the delta (autocorrect, trailing space,
+                // shrink) — never re-send the word, which is what produced
+                // "lsls" and the SwiftKey delete loop.
+                val composedEagerly = composingText.isNotEmpty()
                 //
                 // Filter newlines from committed text — Enter is handled by
                 // sendKeyEvent(KEYCODE_ENTER) when the IME sends both.
@@ -1457,11 +1474,15 @@ internal class ImeInputView(
                 // dispatches Enter after one frame if sendKeyEvent didn't fire.
                 val filtered = committedText.replace("\n", "").replace("\r", "")
                 if (filtered.isNotEmpty()) {
-                    // If the IME earlier marked a region as composing (English
-                    // autocorrect: "teh " selected for replacement with "the"),
-                    // back-space that many chars before laying the new text
-                    // down. See [setComposingRegion] + [pendingReplacementLength].
-                    if (pendingReplacementLength > 0) {
+                    if (composedEagerly) {
+                        applyComposingDelta(composingText, filtered)
+                        composingText = ""
+                    } else if (pendingReplacementLength > 0) {
+                        // No composition in flight: the IME earlier marked an
+                        // already-committed word as a composing region (English
+                        // autocorrect: "teh " → "the"). Back-space that many
+                        // chars before laying the new text down. See
+                        // [setComposingRegion] + [pendingReplacementLength].
                         sendBackspaces(pendingReplacementLength)
                         pendingReplacementLength = 0
                     }
@@ -1487,12 +1508,14 @@ internal class ImeInputView(
                                 editable?.clear()
                                 onUpdateSelection(this@ImeInputView, 0, 0, -1, -1)
                             }
-                            if (segment.isNotEmpty()) sendTextInput(segment)
+                            // An eagerly composed word is already in the
+                            // terminal — only the line breaks are owed.
+                            if (!composedEagerly && segment.isNotEmpty()) sendTextInput(segment)
                         }
                         // One IME restart after the batch (not per segment) —
                         // same SwiftKey line-boundary reset as the key path.
                         if (fullEditor) postRestartImeAtLineBoundary()
-                    } else {
+                    } else if (!composedEagerly) {
                         sendTextInput(filtered)
                     }
                 } else if (committedText.contains('\n') || committedText.contains('\r')) {
@@ -1507,7 +1530,9 @@ internal class ImeInputView(
                 }
             }
             composingText = ""
-            _composingText.value = ""
+            // Composition (if any) was fully reconciled above; never carry a
+            // pending replacement into an unrelated later commit.
+            pendingReplacementLength = 0
             // Do NOT clear the editable here — Gboard needs recent chars
             // in the Editable to decide whether to offer an autocorrect
             // suggestion and to route replacement via setComposingRegion.
