@@ -1253,7 +1253,11 @@ internal class ImeInputView(
         private fun flushComposingBeforeEnter() {
             if (!fullEditor || composingText.isEmpty()) return
             val pending = composingText
-            sendTextInput(pending)
+            // Eager model: the composition was already typed into the
+            // terminal by setComposingText, so there is nothing to flush —
+            // only remember it so a late re-commit of the same line
+            // (SwiftKey commits on the NEXT word boundary) is dropped
+            // instead of duplicated.
             enterFlushedText = pending
             composingText = ""
             _composingText.value = ""
