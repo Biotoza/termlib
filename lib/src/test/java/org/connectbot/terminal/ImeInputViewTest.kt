@@ -1362,6 +1362,120 @@ class ImeInputViewTest {
         assertEquals("a", effectiveText(outputs))
     }
 
+    // === Sticky toolbar Alt + soft-keyboard routes (SwiftKey VISIBLE_PASSWORD) ===
+    // One-shot Alt is tapped on the toolbar, then a key arrives from the IME.
+    // Every IME route (sendKeyEvent / commitText / deferred-Enter fallback)
+    // must carry the sticky Alt into the terminal as an ESC prefix.
+
+    private fun createFullEditorCaptureWithModifiersAndKeyListener(
+        mods: TestModifierManager,
+    ): Triple<InputConnection, ImeInputView, MutableList<ByteArray>> {
+        val outputs = mutableListOf<ByteArray>()
+        val emulator = TerminalEmulatorFactory.create(
+            initialRows = 24,
+            initialCols = 80,
+            onKeyboardInput = { data -> outputs.add(data.copyOf()) },
+        )
+        val handler = KeyboardHandler(emulator)
+        handler.modifierManager = mods
+        var ic: InputConnection? = null
+        var view: ImeInputView? = null
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            view = ImeInputView(context, handler).also { v ->
+                // Mirrors the production Terminal.kt wiring.
+                v.setOnKeyListener { _, _, event ->
+                    if (event.action == KeyEvent.ACTION_DOWN &&
+                        ImeInputView.shouldResetImeBufferOnKey(event.keyCode)
+                    ) {
+                        v.resetImeBuffer()
+                    }
+                    handler.onKeyEvent(androidx.compose.ui.input.key.KeyEvent(event))
+                }
+                v.isComposeModeActive = true // fullEditor path (== Standard/Custom mode)
+                ic = v.onCreateInputConnection(EditorInfo())
+            }
+        }
+        return Triple(ic!!, view!!, outputs)
+    }
+
+    @Test
+    fun testStickyAltCommitTextCharProducesEscapePrefix() {
+        val mods = TestModifierManager(alt = true)
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("a", 1)
+        }
+        drainMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertTrue("commitText('a') with sticky Alt must emit ESC (0x1B)", bytes.contains(0x1B.toByte()))
+        assertTrue("commitText('a') with sticky Alt must emit 'a'", bytes.contains('a'.code.toByte()))
+    }
+
+    @Test
+    fun testStickyAltSendKeyEventCharProducesEscapePrefix() {
+        val mods = TestModifierManager(alt = true)
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A))
+        }
+        drainMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertTrue("sendKeyEvent('a') with sticky Alt must emit ESC (0x1B)", bytes.contains(0x1B.toByte()))
+        assertTrue("sendKeyEvent('a') with sticky Alt must emit 'a'", bytes.contains('a'.code.toByte()))
+    }
+
+    @Test
+    fun testStickyAltSendKeyEventEnterProducesEscapeCr() {
+        val mods = TestModifierManager(alt = true)
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        }
+        drainMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertTrue("Enter with sticky Alt must emit ESC (0x1B)", bytes.contains(0x1B.toByte()))
+        assertTrue("Enter must reach the terminal as CR (0x0D)", bytes.contains(0x0D.toByte()))
+    }
+
+    @Test
+    fun testStickyAltCommitTextNewlineProducesEscapeCr() {
+        val mods = TestModifierManager(alt = true)
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("\n", 1) // IMEs in password-like fields often commit "\n" only
+        }
+        advanceMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertTrue("commitText(newline) with sticky Alt must emit ESC (0x1B)", bytes.contains(0x1B.toByte()))
+        assertTrue("commitText(newline) must reach the terminal as CR (0x0D)", bytes.contains(0x0D.toByte()))
+    }
+
+    @Test
+    fun testStickyAltNotEatenByZeroLengthDeleteBeforeEnter() {
+        // Some IMEs send deleteSurroundingText(0, 0) (a no-op "erase nothing")
+        // before the Enter key. It must NOT spend the one-shot Alt.
+        val mods = TestModifierManager(alt = true)
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.deleteSurroundingText(0, 0)
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+        }
+        drainMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertTrue("Enter after (0,0) delete with sticky Alt must emit ESC (0x1B)", bytes.contains(0x1B.toByte()))
+        assertTrue("Enter after (0,0) delete must reach the terminal as CR (0x0D)", bytes.contains(0x0D.toByte()))
+    }
+
     // === #298 (agross repro): Enter mid-composition in Standard/Compose mode ===
     // "ls<Return>ls<Return>exit" reached the shell as "lslsexit" — the composed
     // line and/or its Enter never arrived, so lines concatenated on one prompt.
