@@ -132,6 +132,23 @@ internal class ImeInputView(
         }
 
     /**
+     * When true, the Standard keyboard preset ALSO sets
+     * IME_FLAG_NO_EXTRACT_UI (suppresses the IME's fullscreen-editor
+     * overlay in landscape). Separate from the Custom-mode toggle so a
+     * Standard-mode user (suggestions on) can still kill the extract UI.
+     * Default false — Standard keeps full IME features. (#hd10 T4)
+     */
+    var noExtractUiInStandard: Boolean = false
+        set(value) {
+            if (field == value) return
+            field = value
+            if (windowToken != null) {
+                flushCompositionBeforeRestart()
+                inputMethodManager.restartInput(this)
+            }
+        }
+
+    /**
      * Live IME composition text (romaji mid-conversion, pinyin candidates, etc.)
      * Emits the empty string when no composition is active. Observed by the
      * terminal UI to render a floating composer overlay near the cursor
@@ -544,9 +561,14 @@ internal class ImeInputView(
         // explicitly opted into full IME features, and some IMEs
         // (Gboard included) interpret NO_EXTRACT_UI as "this field
         // doesn't want rich editing" and suppress composition-based
-        // autocorrect.
+        // autocorrect. The separate noExtractUiInStandard opt-in lets a
+        // Standard-mode user suppress the extract UI anyway. (#hd10 T4)
         val noExtractUi = if (allowStandardKeyboard) {
-            0
+            if (noExtractUiInStandard) {
+                EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            } else {
+                0
+            }
         } else {
             EditorInfo.IME_FLAG_NO_EXTRACT_UI
         }

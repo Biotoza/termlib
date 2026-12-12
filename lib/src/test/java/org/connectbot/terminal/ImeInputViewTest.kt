@@ -1476,6 +1476,38 @@ class ImeInputViewTest {
         assertTrue("Enter after (0,0) delete must reach the terminal as CR (0x0D)", bytes.contains(0x0D.toByte()))
     }
 
+    // === noExtractUiInStandard opt-in for the Standard preset (#hd10 T4) ===
+
+    @Test
+    fun testStandardModeNoExtractUiDefaultOff() {
+        val (_, view, _) = createNonComposeModeCapture()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            view.allowStandardKeyboard = true
+            view.noExtractUiInStandard = false
+            val ei = EditorInfo()
+            view.onCreateInputConnection(ei)
+            assertFalse(
+                "Standard mode must not set NO_EXTRACT_UI by default",
+                (ei.imeOptions and EditorInfo.IME_FLAG_NO_EXTRACT_UI) != 0,
+            )
+        }
+    }
+
+    @Test
+    fun testStandardModeNoExtractUiOptInSetsFlag() {
+        val (_, view, _) = createNonComposeModeCapture()
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            view.allowStandardKeyboard = true
+            view.noExtractUiInStandard = true
+            val ei = EditorInfo()
+            view.onCreateInputConnection(ei)
+            assertTrue(
+                "Standard mode with noExtractUiInStandard must set NO_EXTRACT_UI",
+                (ei.imeOptions and EditorInfo.IME_FLAG_NO_EXTRACT_UI) != 0,
+            )
+        }
+    }
+
     // === #298 (agross repro): Enter mid-composition in Standard/Compose mode ===
     // "ls<Return>ls<Return>exit" reached the shell as "lslsexit" — the composed
     // line and/or its Enter never arrived, so lines concatenated on one prompt.

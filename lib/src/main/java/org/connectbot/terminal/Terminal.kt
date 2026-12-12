@@ -624,6 +624,14 @@ fun Terminal(
      * (#115 follow-up). Default null = use the preset logic.
      */
     customImeFlags: ImeFlagBundle? = null,
+    /**
+     * When true, the Standard keyboard preset also sets
+     * IME_FLAG_NO_EXTRACT_UI (suppresses the IME's fullscreen-editor
+     * overlay in landscape). Separate from the Custom-mode toggle so a
+     * Standard-mode user (suggestions on) can still kill the extract UI.
+     * Default false — Standard keeps full IME features. (#hd10 T4)
+     */
+    noExtractUiInStandard: Boolean = false,
     onPasteShortcut: (() -> Unit)? = null,
     onPasteRequest: (() -> Unit)? = null,
     rightAltMode: RightAltMode = RightAltMode.CharacterModifier,
@@ -717,6 +725,7 @@ fun Terminal(
         allowStandardKeyboard = allowStandardKeyboard,
         rawKeyboardMode = rawKeyboardMode,
         customImeFlags = customImeFlags,
+        noExtractUiInStandard = noExtractUiInStandard,
         onPasteShortcut = onPasteShortcut,
         onScrollControllerAvailable = onScrollControllerAvailable,
         onPasteRequest = onPasteRequest,
@@ -768,6 +777,7 @@ internal fun TerminalWithAccessibility(
     allowStandardKeyboard: Boolean = false,
     rawKeyboardMode: Boolean = false,
     customImeFlags: ImeFlagBundle? = null,
+    noExtractUiInStandard: Boolean = false,
     onPasteShortcut: (() -> Unit)? = null,
     onScrollControllerAvailable: ((ScrollController) -> Unit)? = null,
     onPasteRequest: (() -> Unit)? = null,
@@ -3665,6 +3675,7 @@ internal fun TerminalWithAccessibility(
                         this.allowStandardKeyboard = allowStandardKeyboard
                         this.rawKeyboardMode = rawKeyboardMode
                         this.customImeFlags = customImeFlags
+                        this.noExtractUiInStandard = noExtractUiInStandard
                         // Set up key event handling
                         setOnKeyListener { _, _, event ->
                             if (event.action == android.view.KeyEvent.ACTION_DOWN &&
@@ -3705,6 +3716,7 @@ internal fun TerminalWithAccessibility(
                     view.allowStandardKeyboard = allowStandardKeyboard
                     view.rawKeyboardMode = rawKeyboardMode
                     view.customImeFlags = customImeFlags
+                    view.noExtractUiInStandard = noExtractUiInStandard
                     view.onPasteRequest = onPasteRequest
                     view.onInteropUpdate()
                 },
