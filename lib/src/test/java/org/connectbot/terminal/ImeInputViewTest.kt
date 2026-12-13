@@ -196,6 +196,36 @@ class ImeInputViewTest {
         assertEquals("hello", ic.getEditable()?.toString())
     }
 
+    // === the editable survives a recreated connection (restartInput) ===
+
+    @Test
+    fun testNewConnectionSeesTextOfPreviousOne() {
+        // restartInput (line-boundary reset or focus-repair restart) makes the
+        // framework call onCreateInputConnection again. BaseInputConnection
+        // would hand the IME a fresh empty buffer, blanking its mirror of the
+        // typed text. The shared editable must carry the text across.
+        val view = makeView()
+        val first = view.ic(composeMode = true)
+        first.commitText("git status", 1)
+
+        val second = view.ic(composeMode = true)
+
+        assertEquals("git status", second.getEditable()?.toString())
+    }
+
+    @Test
+    fun testSharedEditableDoesNotLeakAcrossViewInstances() {
+        // Each view owns its mirror; a fresh view must start blank even if
+        // another view on the same screen holds text.
+        val firstView = makeView()
+        firstView.ic(composeMode = true).commitText("leak me", 1)
+
+        val secondView = makeView()
+        val ic = secondView.ic(composeMode = true)
+
+        assertEquals("", ic.getEditable()?.toString())
+    }
+
     @Test
     fun testSendBackspaceKeyDownShrinksEditableByOne() {
         // Gboard Telex reads getTextBeforeCursor. A terminal DEL that leaves

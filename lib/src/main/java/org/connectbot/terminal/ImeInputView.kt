@@ -22,6 +22,7 @@ import android.graphics.Rect
 import android.os.SystemClock
 import android.text.Editable
 import android.text.Selection
+import android.text.SpannableStringBuilder
 import android.util.Log
 import android.view.KeyEvent
 import android.view.View
@@ -679,6 +680,20 @@ internal class ImeInputView(
     private var activeConnection: TerminalInputConnection? = null
 
     /**
+     * The editable shared across every [TerminalInputConnection] of this view.
+     *
+     * BaseInputConnection creates a fresh empty buffer per connection, so a
+     * restartInput at a line boundary (or a focus-repair restart mid-line)
+     * used to blank the IME's mirror of the text it had typed. SwiftKey then
+     * rebuilt its word-undo history against an empty field while the terminal
+     * still held the words — backspace "ate" words from its suggestions in
+     * reverse, the cursor appeared stuck, and after the next restart input
+     * could stop arriving altogether. One shared buffer makes the mirror
+     * continuous across connection churn. (#hd10)
+     */
+    private val sharedEditable: SpannableStringBuilder = SpannableStringBuilder()
+
+    /**
      * Clears the IME's internal text buffer and resets its selection state to (0, 0).
      *
      * Call this after key events that are dispatched outside the InputConnection (e.g. physical
@@ -702,6 +717,13 @@ internal class ImeInputView(
         targetView: View,
         private val fullEditor: Boolean,
     ) : BaseInputConnection(targetView, fullEditor) {
+
+        /** See [ImeInputView.sharedEditable] — the mirror must survive
+         *  restartInput, so every connection edits the same buffer. */
+        override fun getEditable(): Editable? {
+            if (!fullEditor) return null
+            return sharedEditable
+        }
 
         private var composingText: String = ""
 
