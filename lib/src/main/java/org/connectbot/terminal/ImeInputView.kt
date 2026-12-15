@@ -818,6 +818,17 @@ internal class ImeInputView(
 
         override fun setComposingRegion(start: Int, end: Int): Boolean {
             Log.d(TAG, "setComposingRegion(start=$start, end=$end) composingText.len=${composingText.length}")
+            // Zero-length region (start == end): BaseInputConnection's
+            // super implementation places a COMPOSING span of zero length
+            // on the Editable, which spams SPAN_EXCLUSIVE_EXCLUSIVE errors
+            // and, with SwiftKey, triggers an endless getExtractedText /
+            // setComposingRegion re-read loop. Nothing to mark — skip the
+            // span entirely and just clear the replacement bookkeeping.
+            if (start == end && composingText.isEmpty()) {
+                pendingReplacementLength = 0
+                notifyImeSelection()
+                return true
+            }
             super.setComposingRegion(start, end)
             // Only honour this when no composition is already in flight.
             // An active composition means the IME is re-scoping its own
@@ -940,7 +951,13 @@ internal class ImeInputView(
                 val delta = new.substring(old.length)
                 if (delta.isNotEmpty()) {
                     sendTextInput(delta)
-                    delta.forEach { pendingSuppressChars.addLast(it) }
+                    // #110 suppression is for Samsung's Secure-mode batch
+                    // re-fire. In fullEditor the IME reports composition
+                    // exclusively via setComposingText/commitText and never
+                    // re-fires chars through sendKeyEvent, so queueing here
+                    // only grows the deque forever (observed 44→58 live)
+                    // and skews the suppression bookkeeping.
+                    if (!fullEditor) delta.forEach { pendingSuppressChars.addLast(it) }
                 }
                 return
             }
@@ -955,7 +972,7 @@ internal class ImeInputView(
             sendBackspaces(old.length)
             if (new.isNotEmpty()) {
                 sendTextInput(new)
-                new.forEach { pendingSuppressChars.addLast(it) }
+                if (!fullEditor) new.forEach { pendingSuppressChars.addLast(it) }
             }
         }
 

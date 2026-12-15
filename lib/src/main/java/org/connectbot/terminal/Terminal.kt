@@ -3494,7 +3494,11 @@ internal fun TerminalWithAccessibility(
                 // viewport — so the result is clamped into the box like the X
                 // position above.
                 val buttonY = clampSelectionOverlayY(
-                    rawY = endPosition.first * baseCharHeight -
+                    // Place the pill ABOVE the selection-end row (one full
+                    // char height up): at a single-word selection the old
+                    // position covered the word itself and hid the drag
+                    // handles underneath the menu (live test 15.12).
+                    rawY = (endPosition.first - 1) * baseCharHeight -
                         keyboardCoveredPx -
                         with(density) { COPY_BUTTON_OFFSET.toPx() },
                     buttonHeightPx = with(density) { COPY_BUTTON_SIZE.toPx() },
