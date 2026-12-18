@@ -797,6 +797,15 @@ internal class ImeInputView(
         private var pendingReplacementLength: Int = 0
 
         /**
+         * Cursor position at the end of the region [pendingReplacementLength]
+         * refers to, or -1 when no region is armed. The region is only valid
+         * while the cursor still sits there — once the user deletes or commits
+         * elsewhere, the length alone is a stale guess that must not erase
+         * unrelated text (hd10-fix5).
+         */
+        private var replacementEnd: Int = -1
+
+        /**
          * In `fullEditor` mode (Standard / Compose), text the IME tried to
          * compose while a sticky Ctrl/Alt was active — already dispatched to
          * the terminal eagerly as a control combo (so e.g. Ctrl-D fires now
@@ -826,6 +835,7 @@ internal class ImeInputView(
             // span entirely and just clear the replacement bookkeeping.
             if (start == end && composingText.isEmpty()) {
                 pendingReplacementLength = 0
+                replacementEnd = -1
                 notifyImeSelection()
                 return true
             }
@@ -840,6 +850,7 @@ internal class ImeInputView(
                 // e.g. the whole document length would otherwise blow away
                 // the user's shell history on the next commit.
                 pendingReplacementLength = (end - start).coerceIn(0, MAX_REPLACEMENT_LENGTH)
+                replacementEnd = end
             }
             notifyImeSelection()
             return true
@@ -917,16 +928,29 @@ internal class ImeInputView(
             // The overlay state (_composingText) is deliberately NOT updated
             // here: nothing is parked in the container any more.
             if (pendingReplacementLength > 0) {
-                // The region the IME is composing over is ALREADY in the
-                // terminal (a committed word re-marked via setComposingRegion
-                // for autocorrect). There is nothing to type for the
-                // composition itself — the terminal already holds the text
-                // this will replace — so only track it; commitText applies
-                // the delta.
-                composingText = newText
-                super.setComposingText(text, newCursorPosition)
-                notifyImeSelection()
-                return true
+                // hd10-fix5: the region is only valid while the cursor still
+                // sits at its end (the IME is about to replace that word).
+                // If the user has moved on — a space was committed, letters
+                // were deleted or retyped elsewhere — the region is stale:
+                // tracking the new word here would keep it out of the
+                // terminal until the next punctuation commit, which would
+                // then backspace the stale length over unrelated text.
+                // Drop the stale region and fall through to eager typing.
+                val cursor = editable?.let { Selection.getSelectionStart(it) } ?: -1
+                if (replacementEnd >= 0 && cursor == replacementEnd) {
+                    // The region the IME is composing over is ALREADY in the
+                    // terminal (a committed word re-marked via setComposingRegion
+                    // for autocorrect). There is nothing to type for the
+                    // composition itself — the terminal already holds the text
+                    // this will replace — so only track it; commitText applies
+                    // the delta.
+                    composingText = newText
+                    super.setComposingText(text, newCursorPosition)
+                    notifyImeSelection()
+                    return true
+                }
+                pendingReplacementLength = 0
+                replacementEnd = -1
             }
 
             applyComposingDelta(composingText, newText)
@@ -1002,6 +1026,7 @@ internal class ImeInputView(
             // way, don't carry a pending length into an unrelated future
             // commit.
             pendingReplacementLength = 0
+            replacementEnd = -1
             // Do NOT clear the editable here. finishComposingText only
             // signals end of ONE composition event, not end of the
             // whole input. Clearing would wipe the context Gboard uses
@@ -1150,6 +1175,22 @@ internal class ImeInputView(
             // dispatch it to the terminal. sendKeyEvent(DEL) also reaches
             // dispatchKeyEvent; skip the Editable shrink there so
             // super.deleteSurroundingText is the single editor update.
+            //
+            // hd10-fix5: a pending replacement region is stale the moment the
+            // user deletes by hand around it. Without this reset, SwiftKey
+            // (predictions on, auto-correct off) marks each committed word
+            // with setComposingRegion, the user backspaces part of it, and the
+            // remembered length survives: every later setComposingText takes
+            // the "region already in the terminal — only track" branch and
+            // NEW WORDS NEVER REACH THE TERMINAL until the next punctuation
+            // commit, which then backspaces that stale length over unrelated
+            // text before laying the word down (the fix4 live-test delete
+            // mess). A fresh setComposingRegion re-arms the region whenever
+            // the IME actually wants a replacement.
+            if (bounded > 0) {
+                pendingReplacementLength = 0
+                replacementEnd = -1
+            }
             suppressEditableDeleteForDel = true
             try {
                 for (i in 0 until bounded) {
@@ -1550,6 +1591,7 @@ internal class ImeInputView(
                         // [setComposingRegion] + [pendingReplacementLength].
                         sendBackspaces(pendingReplacementLength)
                         pendingReplacementLength = 0
+                        replacementEnd = -1
                     }
                     if (committedText.contains('\n') || committedText.contains('\r')) {
                         // #298 (agross): mixed text+newline commit — IMEs that
@@ -1598,6 +1640,7 @@ internal class ImeInputView(
             // Composition (if any) was fully reconciled above; never carry a
             // pending replacement into an unrelated later commit.
             pendingReplacementLength = 0
+            replacementEnd = -1
             // Do NOT clear the editable here — Gboard needs recent chars
             // in the Editable to decide whether to offer an autocorrect
             // suggestion and to route replacement via setComposingRegion.
@@ -1669,6 +1712,7 @@ internal class ImeInputView(
             composingText = ""
             _composingText.value = ""
             pendingReplacementLength = 0
+            replacementEnd = -1
             eagerControlText = ""
             // Stale entries here would suppress legitimate keypresses
             // typed after a mode-change restartInput. Clear with the rest
@@ -1693,12 +1737,14 @@ internal class ImeInputView(
                 _composingText.value = ""
             }
             pendingReplacementLength = 0
+            replacementEnd = -1
             eagerControlText = ""
         }
 
         /** Drop any pending setComposingRegion replacement without consuming it. */
         internal fun resetPendingReplacement() {
             pendingReplacementLength = 0
+            replacementEnd = -1
         }
     }
 
