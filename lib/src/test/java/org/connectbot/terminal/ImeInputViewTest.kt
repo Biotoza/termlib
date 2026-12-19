@@ -165,6 +165,90 @@ class ImeInputViewTest {
         assertEquals(0, extracted?.selectionStart)
     }
 
+    // === fix7: the mirror must track key-event letters and cursor keys ===
+    //
+    // SwiftKey's cursor control (hold Shift + slide) reads the reported
+    // selection to decide whether a forward swipe is valid. The mirror used
+    // to freeze at the stale end position after key-event letters and cursor
+    // keys, so the forward swipe silently never fired in Haven while other
+    // apps worked both ways (живой тест 19-20.12, keyCode-логи).
+
+    @Test
+    fun testMirrorTracksKeyEventLetter() {
+        val mods = TestModifierManager()
+        val (ic, _, _) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A))
+        }
+        drainMainLooper()
+
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        assertEquals("a", extracted?.text?.toString())
+        assertEquals(1, extracted?.selectionStart)
+    }
+
+    @Test
+    fun testMirrorCursorKeysMoveSelection() {
+        val mods = TestModifierManager()
+        val (ic, _, _) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("ab", 1)
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_LEFT))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_LEFT))
+        }
+        drainMainLooper()
+        var extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        assertEquals(1, extracted?.selectionStart)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT))
+        }
+        drainMainLooper()
+        extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        assertEquals(2, extracted?.selectionStart)
+    }
+
+    @Test
+    fun testMirrorRightArrowClampsAtLineEnd() {
+        val mods = TestModifierManager()
+        val (ic, _, _) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("ab", 1)
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_DPAD_RIGHT))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_DPAD_RIGHT))
+        }
+        drainMainLooper()
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        assertEquals(2, extracted?.selectionStart)
+    }
+
+    @Test
+    fun testMirrorAltEnterInsertsNewline() {
+        val mods = TestModifierManager(alt = true)
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("a", 1)
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_ENTER))
+        }
+        drainMainLooper()
+
+        // wire: ESC + CR
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertTrue("Alt+Enter must emit ESC (0x1B)", bytes.contains(0x1B.toByte()))
+        assertTrue("Alt+Enter must emit CR (0x0D)", bytes.contains(0x0D.toByte()))
+        // mirror: the line keeps the newline and the cursor sits after it
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        assertEquals("a\n", extracted?.text?.toString())
+        assertEquals(2, extracted?.selectionStart)
+    }
+
     @Test
     fun testGetExtractedTextStaysNullInSecureMode() {
         // Secure mode has no real Editable and suppresses suggestions outright; there

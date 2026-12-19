@@ -1273,6 +1273,71 @@ internal class ImeInputView(
             deleteOneCodePointFromEditable()
         }
 
+        /**
+         * fix7: advance the editable mirror for a key event that was just
+         * dispatched to the terminal, so getExtractedText and the reported
+         * selection stay in lock-step with the real cursor. SwiftKey's
+         * cursor control (hold Shift + slide) reads the selection to decide
+         * whether a forward swipe is valid — a stale end-of-line selection
+         * makes the forward swipe silently dead, which is why the gesture
+         * only ever moved backward in Haven while other apps work both ways.
+         */
+        private fun mirrorKeyEvent(event: KeyEvent, altEnter: Boolean) {
+            val ed = editable ?: return
+            val sel = Selection.getSelectionEnd(ed)
+                .coerceAtLeast(Selection.getSelectionStart(ed))
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (sel > 0) {
+                        onUpdateSelection(this@ImeInputView, sel - 1, sel - 1, -1, -1)
+                    }
+                }
+
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (sel < ed.length) {
+                        onUpdateSelection(this@ImeInputView, sel + 1, sel + 1, -1, -1)
+                    }
+                }
+
+                KeyEvent.KEYCODE_ENTER -> {
+                    if (altEnter) {
+                        // Alt+Enter = newline inside the input: the line gains
+                        // a '\n' and the cursor sits right after it. The bare
+                        // Enter path clears the mirror in the reset block.
+                        ed.insert(sel, "\n")
+                        onUpdateSelection(this@ImeInputView, sel + 1, sel + 1, -1, -1)
+                    }
+                }
+
+                KeyEvent.KEYCODE_BACKSPACE -> {
+                    // KEYCODE_DEL is mirrored by onUserDelKey; the Ctrl+H form
+                    // (KEYCODE_BACKSPACE) reaches the mirror here.
+                    if (sel > 0) {
+                        ed.delete(sel - 1, sel)
+                        onUpdateSelection(this@ImeInputView, sel - 1, sel - 1, -1, -1)
+                    }
+                }
+
+                KeyEvent.KEYCODE_DEL -> {
+                    // Already mirrored by onUserDelKey on the view path.
+                }
+
+                else -> {
+                    val ch = effectiveCharCode(event)
+                    if (ch != 0 && !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed) {
+                        // A key-event letter. If the same char is already at
+                        // the cursor (echo of a committed char), just advance
+                        // the selection instead of duplicating it.
+                        val atSel = if (sel < ed.length) ed.get(sel).code else -1
+                        if (atSel != ch) {
+                            ed.insert(sel, ch.toChar().toString())
+                        }
+                        onUpdateSelection(this@ImeInputView, sel + 1, sel + 1, -1, -1)
+                    }
+                }
+            }
+        }
+
         private fun deleteOneCodePointFromEditable() {
             val ed = editable ?: return
             if (ed.isEmpty()) return
@@ -1464,6 +1529,17 @@ internal class ImeInputView(
                 flushComposingBeforeEnter()
             }
             val result = this@ImeInputView.dispatchKeyEvent(event)
+            // fix7: keep the IME mirror in lock-step with the terminal.
+            // SwiftKey's shift-hold cursor control reads OUR reported
+            // selection to decide whether a forward move is valid; a
+            // selection stuck at the stale end position makes the forward
+            // swipe silently dead — in Haven the gesture only ever moved
+            // backward while other apps work both ways (they report real
+            // positions). Track key-event letters and horizontal cursor
+            // keys dispatched to the terminal.
+            if (event.action == KeyEvent.ACTION_DOWN) {
+                mirrorKeyEvent(event, isAltEnter)
+            }
             // Clear the IME's text buffer + reset selection ONLY on Enter.
             // Previously this ran after any ACTION_DOWN which clobbered
             // Gboard's editable-tracking after every backspace / DEL we
