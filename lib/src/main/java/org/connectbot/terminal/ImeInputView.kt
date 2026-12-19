@@ -1420,6 +1420,14 @@ internal class ImeInputView(
 
             val isEnterDown = event.action == KeyEvent.ACTION_DOWN &&
                 event.keyCode == KeyEvent.KEYCODE_ENTER
+            // Alt+Enter = newline inside a multi-line input — NOT a command
+            // boundary. The IME must keep its composition context across it,
+            // so the buffer/selection reset and the line-boundary IME restart
+            // below are skipped. Doing them here would restart the
+            // InputConnection mid-gesture: the IME's trailing events
+            // (Enter UP, Alt UP) then hit the OLD, inactive connection and
+            // the combo is lost.
+            val isAltEnter = isEnterDown && event.isAltPressed
             if (isEnterDown) {
                 // Real Enter from IME — cancel any deferred commitText Enter
                 enterHandledByKeyEvent = true
@@ -1439,7 +1447,7 @@ internal class ImeInputView(
             // command-boundary signal where dropping accumulated IME
             // state is correct — prevents "git status<enter>ls -l"
             // from landing in Gboard's suggestion bar as one candidate.
-            if (isEnterDown) {
+            if (isEnterDown && !isAltEnter) {
                 editable?.clear()
                 onUpdateSelection(this@ImeInputView, 0, 0, -1, -1)
                 // #298 round 5: SwiftKey needs a full IME restart to drop its
