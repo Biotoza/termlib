@@ -1310,15 +1310,6 @@ internal class ImeInputView(
                     }
                 }
 
-                KeyEvent.KEYCODE_BACKSPACE -> {
-                    // KEYCODE_DEL is mirrored by onUserDelKey; the Ctrl+H form
-                    // (KEYCODE_BACKSPACE) reaches the mirror here.
-                    if (sel > 0) {
-                        ed.delete(sel - 1, sel)
-                        onUpdateSelection(this@ImeInputView, sel - 1, sel - 1, -1, -1)
-                    }
-                }
-
                 KeyEvent.KEYCODE_DEL -> {
                     // Already mirrored by onUserDelKey on the view path.
                 }
