@@ -522,6 +522,7 @@ internal class ImeInputView(
             }
         }
         if (activeConnection?.consumeSameMessagePrintableEcho(event) == true) {
+            activeConnection?.markEchoConsumed()
             return true
         }
         return super.dispatchKeyEvent(event)
@@ -1323,6 +1324,11 @@ internal class ImeInputView(
                 }
 
                 else -> {
+                    if (echoEventConsumed) {
+                        // The view consumed this key as an echo of a char the
+                        // IME already committed — the mirror already holds it.
+                        return
+                    }
                     val ch = effectiveCharCode(event)
                     if (ch != 0 && !event.isCtrlPressed && !event.isAltPressed && !event.isShiftPressed) {
                         // A key-event letter. If the same char is already at
@@ -1389,6 +1395,11 @@ internal class ImeInputView(
         // the deferred dispatch. If it doesn't arrive within one frame (~16ms),
         // the deferred dispatch fires — covering IMEs that only commitText.
         private var enterHandledByKeyEvent = false
+        /** Set by the view when it consumed a key as an echo of a char the IME already committed. */
+        internal var echoEventConsumed = false
+        internal fun markEchoConsumed() {
+            echoEventConsumed = true
+        }
         private val enterFallbackRunnable = Runnable {
             if (!enterHandledByKeyEvent) {
                 // fix7: capture the sticky state BEFORE dispatch — the
@@ -1528,6 +1539,7 @@ internal class ImeInputView(
                 // newline, so a still-composing line isn't lost / delivered late.
                 flushComposingBeforeEnter()
             }
+            echoEventConsumed = false
             val result = this@ImeInputView.dispatchKeyEvent(event)
             // fix7: keep the IME mirror in lock-step with the terminal.
             // SwiftKey's shift-hold cursor control reads OUR reported

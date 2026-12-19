@@ -228,6 +228,25 @@ class ImeInputViewTest {
     }
 
     @Test
+    fun testMirrorEchoLetterNotDuplicated() {
+        val mods = TestModifierManager()
+        val (ic, _, _) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("a", 1)
+            // Same looper message: the view consumes this 'a' as an echo of
+            // the committed char, so the mirror must NOT insert it again.
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_A))
+            ic.sendKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_A))
+        }
+        drainMainLooper()
+
+        val extracted = ic.getExtractedText(ExtractedTextRequest(), 0)
+        assertEquals("a", extracted?.text?.toString())
+        assertEquals(1, extracted?.selectionStart)
+    }
+
+    @Test
     fun testMirrorAltEnterInsertsNewline() {
         val mods = TestModifierManager(alt = true)
         val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
