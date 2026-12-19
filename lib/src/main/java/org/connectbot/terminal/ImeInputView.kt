@@ -1326,15 +1326,25 @@ internal class ImeInputView(
         private var enterHandledByKeyEvent = false
         private val enterFallbackRunnable = Runnable {
             if (!enterHandledByKeyEvent) {
+                // fix7: capture the sticky state BEFORE dispatch — the
+                // dispatch path consumes one-shot modifiers
+                // (clearTransients), so the guard must read it here.
+                val isAltEnter = keyboardHandler.hasStickyCtrlOrAlt()
                 this@ImeInputView.dispatchKeyEvent(
                     KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_ENTER),
                 )
                 // #298: mirror the sendKeyEvent(ENTER) bookkeeping — this path
                 // bypasses that override, so without the reset a commitText-only
                 // IME accumulates every command into one suggestion context.
-                editable?.clear()
-                onUpdateSelection(this@ImeInputView, 0, 0, -1, -1)
-                if (fullEditor) postRestartImeAtLineBoundary()
+                // Same Alt guard as the sendKeyEvent path: Alt+Enter is a
+                // newline inside the input, not a command boundary — keep the
+                // connection alive so the IME's trailing events don't hit an
+                // inactive InputConnection (fix7, живой тест 19.12).
+                if (!isAltEnter) {
+                    editable?.clear()
+                    onUpdateSelection(this@ImeInputView, 0, 0, -1, -1)
+                    if (fullEditor) postRestartImeAtLineBoundary()
+                }
             }
             enterHandledByKeyEvent = false
         }
@@ -1392,13 +1402,23 @@ internal class ImeInputView(
         }
 
         override fun sendKeyEvent(event: KeyEvent): Boolean {
+            // fix7: cursor/Enter keys are ALWAYS logged with their keyCode —
+            // the spacebar-swipe and Alt+Enter live tests read this from the
+            // phone's own Logcat capture, which runs at DEBUG level
+            // (logContent needs VERBOSE and is off there).
+            val logKeyCode = logContent ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_LEFT ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_UP ||
+                event.keyCode == KeyEvent.KEYCODE_DPAD_DOWN ||
+                event.keyCode == KeyEvent.KEYCODE_ENTER
             Log.d(
                 TAG,
                 // keyCode and unicodeChar each name the character typed, so they are
                 // the payload rather than the metadata here (#518). What these logs
                 // are read for is the suppression bookkeeping, which is kept.
                 "sendKeyEvent(action=${event.action}" +
-                    (if (logContent) " keyCode=${event.keyCode} unicode=${event.unicodeChar}" else "") +
+                    (if (logKeyCode) " keyCode=${event.keyCode} unicode=${event.unicodeChar}" else "") +
                     ") suppressed=$suppressKeyEvents" +
                     " pendingSuppress=${pendingSuppressChars.size}",
             )
@@ -1427,7 +1447,13 @@ internal class ImeInputView(
             // InputConnection mid-gesture: the IME's trailing events
             // (Enter UP, Alt UP) then hit the OLD, inactive connection and
             // the combo is lost.
-            val isAltEnter = isEnterDown && event.isAltPressed
+            // Toolbar Alt+Enter: the Alt lives in the sticky ModifierManager
+            // (keyboardHandler), NOT in the IME event's meta flags — SwiftKey
+            // knows nothing about the toolbar modifier, so event.isAltPressed
+            // is always false on this path and the fix6 skip never fired
+            // (live logcat 19.12: the reset ran on every Alt+Enter).
+            val isAltEnter = isEnterDown &&
+                (event.isAltPressed || keyboardHandler.hasStickyCtrlOrAlt())
             if (isEnterDown) {
                 // Real Enter from IME — cancel any deferred commitText Enter
                 enterHandledByKeyEvent = true

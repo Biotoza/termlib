@@ -3498,7 +3498,11 @@ internal fun TerminalWithAccessibility(
                     // char height up): at a single-word selection the old
                     // position covered the word itself and hid the drag
                     // handles underneath the menu (live test 15.12).
-                    rawY = (endPosition.first - 1) * baseCharHeight -
+                    // 19.12 fix7: the pill still caught half of the
+                    // top-left drag handle — lift another half char height
+                    // so both handles stay fully grabbable (слово Деза:
+                    // «приподнять менюшку на пол-капли»).
+                    rawY = (endPosition.first - 1.5f) * baseCharHeight -
                         keyboardCoveredPx -
                         with(density) { COPY_BUTTON_OFFSET.toPx() },
                     buttonHeightPx = with(density) { COPY_BUTTON_SIZE.toPx() },
