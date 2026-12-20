@@ -440,6 +440,38 @@ internal fun clampSelectionOverlayX(rawX: Float, rowWidthPx: Float, availableWid
 internal fun clampSelectionOverlayY(rawY: Float, buttonHeightPx: Float, availableHeight: Float): Float = rawY.coerceAtLeast(0f).coerceAtMost(maxOf(0f, availableHeight - buttonHeightPx))
 
 /**
+ * Vertical position of the selection pill (fix8): anchored to the handle
+ * geometry instead of a char-height guess. The start handle circle hangs
+ * [handleSizePx] above the character top, so the pill's bottom must clear
+ * that circle plus [clearancePx] of visible air. The previous 1.5 char
+ * heights (≈54px on the S24) was shorter than the 72px handle and left the
+ * pill sitting on the капля (live test 20.12, «практически не поднялось»).
+ */
+internal fun selectionPillRawY(
+    endRow: Int,
+    baseCharHeight: Float,
+    keyboardCoveredPx: Float,
+    handleSizePx: Float,
+    clearancePx: Float,
+    buttonOffsetPx: Float,
+): Float = endRow * baseCharHeight - keyboardCoveredPx - handleSizePx - clearancePx - buttonOffsetPx
+
+/**
+ * Horizontal position of the selection pill (fix8): centered on the
+ * selection's column midpoint so the pill can't sit on the start handle
+ * when the word hugs the screen edge (the old end-anchored position
+ * clamped LEFT and parked the pill's left corner on the left капля).
+ * Returns the pill's LEFT-edge X; the caller clamps it via
+ * [clampSelectionOverlayX], which keeps a short first word on screen.
+ */
+internal fun selectionPillRawX(
+    startCol: Int,
+    endCol: Int,
+    baseCharWidth: Float,
+    pillWidthPx: Float,
+): Float = ((startCol + endCol) / 2f) * baseCharWidth - pillWidthPx / 2f
+
+/**
  * Touch radius in pixels for detecting selection handle touches.
  */
 private const val HANDLE_HIT_RADIUS = 80f
@@ -478,6 +510,13 @@ private const val MAGNIFIER_ROW_RANGE = 3
  * Width of selection handles (teardrop shape) in dp.
  */
 private val SELECTION_HANDLE_WIDTH = 24.dp
+/**
+ * Vertical gap between the bottom of the selection pill and the top of the
+ * start drag handle (fix8). The lift must clear the handle circle with
+ * visible air — the old char-height-based lift left the pill sitting on
+ * the handle (white on white, live test 20.12).
+ */
+private val SELECTION_PILL_CLEARANCE = 8.dp
 
 /**
  * Case-edge clearance for selection: finger travel inside this distance of
@@ -3480,8 +3519,21 @@ internal fun TerminalWithAccessibility(
                     minRowWidthPx = minButtonRowWidthPx,
                     measuredRowWidthPx = measuredRowWidthPx,
                 )
+                // fix8: center the pill horizontally over the selection so
+                // it can't sit on the start handle when the word hugs the
+                // screen edge (the old end-anchored position clamped LEFT
+                // and parked the pill's left corner on the left капля).
+                // clampSelectionOverlayX keeps the result inside the
+                // viewport, so a short first word can't push the pill off
+                // screen.
+                val startPosition = range.getStartPosition()
                 val buttonX = clampSelectionOverlayX(
-                    rawX = endPosition.second * baseCharWidth,
+                    rawX = selectionPillRawX(
+                        startCol = startPosition.second,
+                        endCol = endPosition.second,
+                        baseCharWidth = baseCharWidth,
+                        pillWidthPx = buttonRowWidthPx,
+                    ),
                     rowWidthPx = buttonRowWidthPx,
                     availableWidth = availableWidth.toFloat(),
                 )
@@ -3494,17 +3546,22 @@ internal fun TerminalWithAccessibility(
                 // viewport — so the result is clamped into the box like the X
                 // position above.
                 val buttonY = clampSelectionOverlayY(
-                    // Place the pill ABOVE the selection-end row (one full
-                    // char height up): at a single-word selection the old
-                    // position covered the word itself and hid the drag
-                    // handles underneath the menu (live test 15.12).
-                    // 19.12 fix7: the pill still caught half of the
-                    // top-left drag handle — lift another half char height
-                    // so both handles stay fully grabbable (слово Деза:
-                    // «приподнять менюшку на пол-капли»).
-                    rawY = (endPosition.first - 1.5f) * baseCharHeight -
-                        keyboardCoveredPx -
-                        with(density) { COPY_BUTTON_OFFSET.toPx() },
+                    // Place the pill ABOVE the selection-end row. fix8: the
+                    // lift is anchored to the handle geometry instead of a
+                    // char-height guess — the start handle hangs 24dp above
+                    // the character top, so the pill's bottom must clear
+                    // that circle plus a visible gap. The previous 1.5 char
+                    // heights (≈54px on the S24) was shorter than the 72px
+                    // handle, leaving the pill on the капля (live test
+                    // 20.12, «практически не поднялось»).
+                    rawY = selectionPillRawY(
+                        endRow = endPosition.first,
+                        baseCharHeight = baseCharHeight,
+                        keyboardCoveredPx = keyboardCoveredPx,
+                        handleSizePx = with(density) { SELECTION_HANDLE_WIDTH.toPx() },
+                        clearancePx = with(density) { SELECTION_PILL_CLEARANCE.toPx() },
+                        buttonOffsetPx = with(density) { COPY_BUTTON_OFFSET.toPx() },
+                    ),
                     buttonHeightPx = with(density) { COPY_BUTTON_SIZE.toPx() },
                     availableHeight = availableHeight.toFloat(),
                 )

@@ -954,7 +954,7 @@ internal class ImeInputView(
                 replacementEnd = -1
             }
 
-            applyComposingDelta(composingText, newText)
+            applyComposingDelta(composingText, newText, terminalTail = editable?.toString())
             composingText = newText
             super.setComposingText(text, newCursorPosition)
             notifyImeSelection()
@@ -970,8 +970,42 @@ internal class ImeInputView(
          * on its eventual flush (space/enter); without suppression the
          * terminal would receive each char twice. (#110)
          */
-        private fun applyComposingDelta(old: String, new: String) {
+        private fun applyComposingDelta(
+            old: String,
+            new: String,
+            terminalTail: String? = null,
+        ) {
             if (old == new) return
+            // fix8: align against the terminal mirror BEFORE the prefix
+            // shortcuts. SwiftKey's re-correction re-includes text the
+            // terminal ALREADY holds — composing "Р" arrives as
+            // "пофиксился.Ра" (the committed "пофиксился." is part of the
+            // new buffer) and numeric predictions do the same ("1" becomes
+            // "11.12" while "11." is already on screen — live logcat 20.12
+            // produced "пофиксилсяпофиксился" and "11.11.12"). The longest
+            // suffix of the terminal line that is also a prefix of `new` is
+            // already in place, so only the remaining tail must be sent; if
+            // that overlap covers the whole old composing, nothing needs to
+            // be backspaced either. Shrinks (new shorter than old) never
+            // reach the no-op branch — k is capped by new.length — and fall
+            // through to the legacy paths below.
+            if (old.isNotEmpty() && terminalTail != null) {
+                val windowLen = minOf(terminalTail.length, MAX_REPLACEMENT_LENGTH + old.length)
+                val window = terminalTail.substring(terminalTail.length - windowLen)
+                var k = minOf(window.length, new.length)
+                while (k > 0 && !new.regionMatches(0, window, window.length - k, k)) k--
+                if (k >= old.length) {
+                    val tail = new.substring(k)
+                    if (tail.isNotEmpty()) {
+                        sendTextInput(tail)
+                        // #110 suppression is for Samsung's Secure-mode batch
+                        // re-fire; in fullEditor only the composing delta
+                        // reaches sendKeyEvent (same rule as the append below).
+                        if (!fullEditor) tail.forEach { pendingSuppressChars.addLast(it) }
+                    }
+                    return
+                }
+            }
             if (new.startsWith(old)) {
                 val delta = new.substring(old.length)
                 if (delta.isNotEmpty()) {
@@ -1290,13 +1324,22 @@ internal class ImeInputView(
             when (event.keyCode) {
                 KeyEvent.KEYCODE_DPAD_LEFT -> {
                     if (sel > 0) {
-                        onUpdateSelection(this@ImeInputView, sel - 1, sel - 1, -1, -1)
+                        // fix8: move the REAL mirror position. fix7 only
+                        // called onUpdateSelection — a notification to the
+                        // IME — and never moved the Selection inside the
+                        // Editable, so getExtractedText kept reporting the
+                        // stale end position and SwiftKey's shift-swipe
+                        // still refused to move forward (live logcat 20.12:
+                        // after DPAD_LEFT the extract still said sel=end).
+                        Selection.setSelection(ed, sel - 1)
+                        notifyImeSelection()
                     }
                 }
 
                 KeyEvent.KEYCODE_DPAD_RIGHT -> {
                     if (sel < ed.length) {
-                        onUpdateSelection(this@ImeInputView, sel + 1, sel + 1, -1, -1)
+                        Selection.setSelection(ed, sel + 1)
+                        notifyImeSelection()
                     }
                 }
 
@@ -1306,7 +1349,8 @@ internal class ImeInputView(
                         // a '\n' and the cursor sits right after it. The bare
                         // Enter path clears the mirror in the reset block.
                         ed.insert(sel, "\n")
-                        onUpdateSelection(this@ImeInputView, sel + 1, sel + 1, -1, -1)
+                        Selection.setSelection(ed, sel + 1)
+                        notifyImeSelection()
                     }
                 }
 
@@ -1329,7 +1373,10 @@ internal class ImeInputView(
                         if (atSel != ch) {
                             ed.insert(sel, ch.toChar().toString())
                         }
-                        onUpdateSelection(this@ImeInputView, sel + 1, sel + 1, -1, -1)
+                        // fix8: move the mirror Selection itself, not just
+                        // notify the IME (same class as the DPAD bug above).
+                        Selection.setSelection(ed, sel + 1)
+                        notifyImeSelection()
                     }
                 }
             }
@@ -1624,6 +1671,11 @@ internal class ImeInputView(
                 "commitText(${quoteForLog(committedText)}, newCursorPos=$newCursorPosition)" +
                     " pendingReplacement=$pendingReplacementLength",
             )
+            // fix8: snapshot the mirror BEFORE super.commitText rewrites the
+            // composing span — the re-correction alignment in
+            // applyComposingDelta needs the state the terminal actually has
+            // (committed text + old composing), not the post-commit editable.
+            val mirrorBeforeCommit = editable?.toString()
             // super.commitText() updates the Editable state (needed for IME sync)
             // but also dispatches key events via sendKeyEvent(). Suppress those
             // to avoid double input — we send the text ourselves via sendTextInput().
@@ -1694,7 +1746,7 @@ internal class ImeInputView(
                 val filtered = committedText.replace("\n", "").replace("\r", "")
                 if (filtered.isNotEmpty()) {
                     if (composedEagerly) {
-                        applyComposingDelta(composingText, filtered)
+                        applyComposingDelta(composingText, filtered, terminalTail = mirrorBeforeCommit)
                         composingText = ""
                     } else if (pendingReplacementLength > 0) {
                         // No composition in flight: the IME earlier marked an

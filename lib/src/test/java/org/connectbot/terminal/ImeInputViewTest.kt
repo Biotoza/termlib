@@ -269,6 +269,48 @@ class ImeInputViewTest {
     }
 
     @Test
+    fun testReCorrectionIncludingCommittedWordSendsOnlyTail() {
+        // fix8 (live logcat 20.12): SwiftKey re-corrects the previous word
+        // by re-including it in the new composing buffer — composing "Р"
+        // arrives as "пофиксился.Ра". The committed "пофиксился." is
+        // already in the terminal; only "а" is new. The old code sent
+        // backspace + the whole phrase and produced
+        // "пофиксилсяпофиксился".
+        val mods = TestModifierManager()
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("пофиксился.", 1)
+            ic.setComposingText("Р", 1)
+            ic.setComposingText("пофиксился.Ра", 1)
+        }
+        drainMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertEquals("пофиксился.Ра", bytes.toString(Charsets.UTF_8))
+    }
+
+    @Test
+    fun testNumericPredictionReCorrectionSendsOnlyTail() {
+        // fix8 (live logcat 20.12): after "11." is committed, SwiftKey's
+        // date prediction re-includes it in the composing buffer — "1"
+        // becomes "11.12". Only "2" is new; the old code appended "1.12"
+        // and produced "11.11.12".
+        val mods = TestModifierManager()
+        val (ic, _, outputs) = createFullEditorCaptureWithModifiersAndKeyListener(mods)
+
+        InstrumentationRegistry.getInstrumentation().runOnMainSync {
+            ic.commitText("11.", 1)
+            ic.setComposingText("1", 1)
+            ic.setComposingText("11.12", 1)
+        }
+        drainMainLooper()
+
+        val bytes = outputs.flatMap { it.toList() }.toByteArray()
+        assertEquals("11.12", bytes.toString(Charsets.UTF_8))
+    }
+
+    @Test
     fun testGetExtractedTextStaysNullInSecureMode() {
         // Secure mode has no real Editable and suppresses suggestions outright; there
         // is no document to report and nothing that wants one.

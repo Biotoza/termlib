@@ -18,6 +18,7 @@ package org.connectbot.terminal
 
 import androidx.compose.ui.unit.dp
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
@@ -114,6 +115,64 @@ class SelectionOverlayLayoutTest {
         // A coerceIn(min, max) formulation throws when min > max; the clamp
         // must degenerate to the top edge on viewports shorter than the pill.
         val clamped = clampSelectionOverlayY(rawY = 100f, buttonHeightPx = 128f, availableHeight = 50f)
+        assertEquals(0f, clamped, 0.001f)
+    }
+
+    @Test
+    fun pillRawY_clearsTheHandleCircleWithVisibleAir() {
+        // fix8 (live test 20.12): the S24 handle is 24dp = 72px, the old
+        // lift was 1.5 * 36px = 54px — the pill bottom sat ON the handle.
+        // The lift must be anchored to the handle size + clearance instead.
+        val baseCharHeight = 36f
+        val handleSizePx = 72f
+        val clearancePx = 21f // 8dp at ~2.6 density
+        val buttonOffsetPx = 129.6f // 48dp
+        val endRow = 10
+        val rawY = selectionPillRawY(
+            endRow = endRow,
+            baseCharHeight = baseCharHeight,
+            keyboardCoveredPx = 0f,
+            handleSizePx = handleSizePx,
+            clearancePx = clearancePx,
+            buttonOffsetPx = buttonOffsetPx,
+        )
+        val pillBottom = rawY + buttonOffsetPx
+        val handleTop = endRow * baseCharHeight - handleSizePx
+        assertTrue("pill bottom must sit above the handle top", pillBottom < handleTop)
+        assertEquals(handleTop - clearancePx, pillBottom, 0.001f)
+    }
+
+    @Test
+    fun pillRawX_centersOnTheSelectionMidpoint() {
+        // Word spanning columns 10..20, 10px cells, 100px pill:
+        // midpoint 150 - half pill = 100.
+        val rawX = selectionPillRawX(
+            startCol = 10,
+            endCol = 20,
+            baseCharWidth = 10f,
+            pillWidthPx = 100f,
+        )
+        assertEquals(100f, rawX, 0.001f)
+    }
+
+    @Test
+    fun pillRawX_shortFirstWordStaysOnScreenViaClamp() {
+        // fix8 guard (слово Деза 20.12): a short word at the very start of
+        // the line (e.g. "Привет", cols 0..6) centers the pill left of the
+        // screen edge — the clamp must pull it back to 0, not clip it.
+        val pillWidthPx = 320f
+        val rawX = selectionPillRawX(
+            startCol = 0,
+            endCol = 6,
+            baseCharWidth = 12f,
+            pillWidthPx = pillWidthPx,
+        )
+        assertTrue(rawX < 0f)
+        val clamped = clampSelectionOverlayX(
+            rawX = rawX,
+            rowWidthPx = pillWidthPx,
+            availableWidth = 1000f,
+        )
         assertEquals(0f, clamped, 0.001f)
     }
 }
